@@ -58,14 +58,66 @@ function geomToWkt(geom: any): string | null {
 }
 
 /**
+ * Normalizes coordinate pair to WGS84 [longitude, latitude] in degrees.
+ * Handles:
+ * - Projected EPSG:3857 coordinates (values in meters > 180) -> converted to WGS84 degrees
+ * - Inverted [latitude, longitude] pairs (where lat <= 90 and lon > 90) -> flipped to [lon, lat]
+ */
+function normalizeToLonLat(c: number[]): [number, number] {
+  if (!c || c.length < 2) return [0, 0];
+  let x = c[0];
+  let y = c[1];
+
+  // 1. If coordinates are in Web Mercator meters (> 180 or < -180), convert to WGS84 degrees
+  if (Math.abs(x) > 180 || Math.abs(y) > 180) {
+    const lon = (x / 20037508.34) * 180;
+    let lat = (y / 20037508.34) * 180;
+    lat = (180 / Math.PI) * (2 * Math.atan(Math.exp((lat * Math.PI) / 180)) - Math.PI / 2);
+    x = Math.max(-180, Math.min(180, lon));
+    y = Math.max(-90, Math.min(90, lat));
+  }
+
+  // 2. If coordinates are [lat, lon] where abs(x) <= 90 and abs(y) > 90, flip to [lon, lat]
+  if (Math.abs(x) <= 90 && Math.abs(y) > 90 && Math.abs(y) <= 180) {
+    return [y, x];
+  }
+
+  return [x, y];
+}
+
+/**
+ * Normalizes all coordinates within a GeoJSON geometry recursively to [lon, lat] degrees.
+ */
+function normalizeGeometryCoordinates(geom: any): any {
+  if (!geom || !geom.coordinates) return geom;
+  const clone = JSON.parse(JSON.stringify(geom));
+
+  const transformCoords = (coords: any): any => {
+    if (!Array.isArray(coords)) return coords;
+    if (coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number') {
+      return normalizeToLonLat([coords[0], coords[1]]);
+    }
+    return coords.map(transformCoords);
+  };
+
+  clone.coordinates = transformCoords(clone.coordinates);
+  return clone;
+}
+
+/**
  * Robust in-memory spatial intersection evaluator using Turf.js.
+ * Automatically normalizes coordinates across EPSG:3857, EPSG:4326, and axis-order flips.
  */
 function checkSpatialIntersection(f1: any, f2: any): boolean {
   try {
-    const geom1 = f1?.type === 'Feature' ? f1.geometry : f1;
-    const geom2 = f2?.type === 'Feature' ? f2.geometry : f2;
-    if (!geom1 || !geom2 || !geom1.coordinates || !geom2.coordinates) return false;
-    return booleanIntersects(f1, f2);
+    const rawG1 = f1?.type === 'Feature' ? f1.geometry : f1;
+    const rawG2 = f2?.type === 'Feature' ? f2.geometry : f2;
+    if (!rawG1 || !rawG2 || !rawG1.coordinates || !rawG2.coordinates) return false;
+
+    const geom1 = normalizeGeometryCoordinates(rawG1);
+    const geom2 = normalizeGeometryCoordinates(rawG2);
+
+    return booleanIntersects(geom1, geom2);
   } catch {
     return false;
   }
@@ -124,27 +176,30 @@ function _wktToGeoJson(wkt: string): any | null {
  */
 function geojsonToGml32(geom: any, index: string): string[] {
   if (!geom || !geom.type || !geom.coordinates) return [];
-  const pt = (c: number[]) => `${c[1]} ${c[0]}`; // Y X order for EPSG:4326
+  const pt = (c: number[]) => {
+    const norm = normalizeToLonLat(c);
+    return `${norm[0]} ${norm[1]}`;
+  };
   try {
     switch (geom.type) {
       case 'Point':
-        return [`<gml:Point gml:id="p_${index}" srsName="urn:ogc:def:crs:EPSG::4326"><gml:pos>${pt(geom.coordinates)}</gml:pos></gml:Point>`];
+        return [`<gml:Point gml:id="p_${index}" srsName="http://www.opengis.net/gml/srs/epsg.xml#4326"><gml:pos>${pt(geom.coordinates)}</gml:pos></gml:Point>`];
       case 'MultiPoint':
         return geom.coordinates.map((c: number[], cIdx: number) => {
-          return `<gml:Point gml:id="mp_${index}_${cIdx}" srsName="urn:ogc:def:crs:EPSG::4326"><gml:pos>${pt(c)}</gml:pos></gml:Point>`;
+          return `<gml:Point gml:id="mp_${index}_${cIdx}" srsName="http://www.opengis.net/gml/srs/epsg.xml#4326"><gml:pos>${pt(c)}</gml:pos></gml:Point>`;
         });
       case 'LineString':
-        return [`<gml:LineString gml:id="l_${index}" srsName="urn:ogc:def:crs:EPSG::4326"><gml:posList>${geom.coordinates.map(pt).join(' ')}</gml:posList></gml:LineString>`];
+        return [`<gml:LineString gml:id="l_${index}" srsName="http://www.opengis.net/gml/srs/epsg.xml#4326"><gml:posList>${geom.coordinates.map(pt).join(' ')}</gml:posList></gml:LineString>`];
       case 'MultiLineString':
         return geom.coordinates.map((l: number[][], lIdx: number) => {
-          return `<gml:LineString gml:id="mc_${index}_${lIdx}" srsName="urn:ogc:def:crs:EPSG::4326"><gml:posList>${l.map(pt).join(' ')}</gml:posList></gml:LineString>`;
+          return `<gml:LineString gml:id="mc_${index}_${lIdx}" srsName="http://www.opengis.net/gml/srs/epsg.xml#4326"><gml:posList>${l.map(pt).join(' ')}</gml:posList></gml:LineString>`;
         });
       case 'Polygon': {
         const ext = geom.coordinates[0].map(pt).join(' ');
         const ints = geom.coordinates.slice(1).map((ring: number[][], _rIdx: number) => {
           return `<gml:interior><gml:LinearRing><gml:posList>${ring.map(pt).join(' ')}</gml:posList></gml:LinearRing></gml:interior>`;
         }).join('');
-        return [`<gml:Polygon gml:id="poly_${index}" srsName="urn:ogc:def:crs:EPSG::4326"><gml:exterior><gml:LinearRing><gml:posList>${ext}</gml:posList></gml:LinearRing></gml:exterior>${ints}</gml:Polygon>`];
+        return [`<gml:Polygon gml:id="poly_${index}" srsName="http://www.opengis.net/gml/srs/epsg.xml#4326"><gml:exterior><gml:LinearRing><gml:posList>${ext}</gml:posList></gml:LinearRing></gml:exterior>${ints}</gml:Polygon>`];
       }
       case 'MultiPolygon': {
         const polys: string[] = [];
@@ -153,7 +208,7 @@ function geojsonToGml32(geom: any, index: string): string[] {
           const ints = poly.slice(1).map((ring: number[][], _rIdx: number) => {
             return `<gml:interior><gml:LinearRing><gml:posList>${ring.map(pt).join(' ')}</gml:posList></gml:LinearRing></gml:interior>`;
           }).join('');
-          polys.push(`<gml:Polygon gml:id="mpoly_${index}_${pIdx}" srsName="urn:ogc:def:crs:EPSG::4326"><gml:exterior><gml:LinearRing><gml:posList>${ext}</gml:posList></gml:LinearRing></gml:exterior>${ints}</gml:Polygon>`);
+          polys.push(`<gml:Polygon gml:id="mpoly_${index}_${pIdx}" srsName="http://www.opengis.net/gml/srs/epsg.xml#4326"><gml:exterior><gml:LinearRing><gml:posList>${ext}</gml:posList></gml:LinearRing></gml:exterior>${ints}</gml:Polygon>`);
         });
         return polys;
       }
@@ -175,7 +230,12 @@ function buildSpatialXmlFilter(
   refFeatures: any[],
   operation: string
 ): string | null {
-  const opTag = operation.charAt(0) + operation.slice(1).toLowerCase(); // "Intersects", "Within", etc.
+  const opUpper = (operation || 'INTERSECTS').toUpperCase();
+  const opTag = opUpper === 'CONTAINS' || opUpper === 'INTERSECTS'
+    ? 'Intersects'
+    : opUpper === 'WITHIN'
+      ? 'Within'
+      : opUpper.charAt(0) + opUpper.slice(1).toLowerCase();
   const xmlFilters: string[] = [];
 
   refFeatures.forEach((f, idx) => {
@@ -308,13 +368,14 @@ async function serverDescribeGeomField(
         const xml = await res.text();
         const match =
           xml.match(/name="([^"]+)"[^>]*type="(?:[^"]*:)?(?:[A-Za-z]*[Gg]eom[A-Za-z]*|[A-Za-z]*[Ss]urface[A-Za-z]*|[A-Za-z]*[Pp]oint[A-Za-z]*|[A-Za-z]*[Ll]ine[A-Za-z]*)PropertyType"/) ||
-          xml.match(/name="([^"]+)"[^>]*type="[^"]*gml:[^"]*"/);
+          xml.match(/name="([^"]+)"[^>]*type="[^"]*gml:[^"]*"/) ||
+          xml.match(/<xsd:element[^>]*name="(the_geom|geom|geometry|shape)"/i);
         if (match) return match[1];
       }
     }
   } catch { /* ignore */ }
 
-  return 'geom'; // Safe default
+  return 'the_geom'; // Standard GeoServer default
 }
 
 function parseXmlSchema(xmlText: string): Record<string, string> {
@@ -1233,6 +1294,7 @@ async function handleDirectGeoServerDatasetRequest(endpoint: string, options: Re
       typeName: refLayerId,
       outputFormat: 'application/json',
       maxFeatures: '5000',
+      srsName: 'CRS:84',
       ...(refCqlFilter ? { cql_filter: refCqlFilter } : {}),
     });
 
@@ -1249,6 +1311,7 @@ async function handleDirectGeoServerDatasetRequest(endpoint: string, options: Re
         typeNames: refLayerId,
         outputFormat: 'application/json',
         count: '5000',
+        srsName: 'CRS:84',
         ...(refCqlFilter ? { cql_filter: refCqlFilter } : {}),
       });
       try {
@@ -1320,6 +1383,7 @@ async function handleDirectGeoServerDatasetRequest(endpoint: string, options: Re
         typeName: layerId,
         outputFormat: 'application/json',
         maxFeatures: String(count),
+        srsName: 'CRS:84',
         ...(nonSpatialAttrEcql ? { cql_filter: nonSpatialAttrEcql } : {}),
       });
 
@@ -1336,6 +1400,7 @@ async function handleDirectGeoServerDatasetRequest(endpoint: string, options: Re
           typeNames: layerId,
           outputFormat: 'application/json',
           count: String(count),
+          srsName: 'CRS:84',
           ...(nonSpatialAttrEcql ? { cql_filter: nonSpatialAttrEcql } : {}),
         });
         try {
@@ -1360,7 +1425,7 @@ async function handleDirectGeoServerDatasetRequest(endpoint: string, options: Re
       // If target layer fetch failed with filters, fetch pure features without filters
       if (!targetDataJson || !targetDataJson.features) {
         try {
-          const pureRes = await fetch(`${geoserverUrl}/ows?service=WFS&version=1.1.0&request=GetFeature&typeName=${encodeURIComponent(layerId)}&outputFormat=application/json&maxFeatures=${count}`, { headers });
+          const pureRes = await fetch(`${geoserverUrl}/ows?service=WFS&version=1.1.0&request=GetFeature&typeName=${encodeURIComponent(layerId)}&outputFormat=application/json&maxFeatures=${count}&srsName=CRS:84`, { headers });
           if (pureRes.ok) {
             const pureText = await pureRes.text();
             if (!pureText.includes('<ExceptionReport') && !pureText.includes('<ows:ExceptionReport')) {
@@ -1465,10 +1530,12 @@ async function handleDirectGeoServerDatasetRequest(endpoint: string, options: Re
                 .map((f: any) => (f.id ? String(f.id) : null))
                 .filter(Boolean) as string[];
 
-              return new Response(
-                JSON.stringify({ count: totalMatched, data: featureIds }),
-                { status: 200, headers: { 'Content-Type': 'application/json' } }
-              );
+              if (featureIds.length > 0) {
+                return new Response(
+                  JSON.stringify({ count: totalMatched, data: featureIds }),
+                  { status: 200, headers: { 'Content-Type': 'application/json' } }
+                );
+              }
             } catch { /* JSON parse error, fall through to Turf fallback */ }
           }
         }
