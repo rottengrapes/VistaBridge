@@ -10,6 +10,27 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { resolveInternalGeoServerUrl } from '@/lib/geoserver';
+import { verifyJwt } from '@/lib/jwt';
+
+async function isRequestAuthenticated(req: NextRequest): Promise<boolean> {
+  const cookieStore = await cookies();
+  const authHeader = req.headers.get('authorization');
+  if (authHeader?.startsWith('Bearer ')) {
+    const verified = verifyJwt(authHeader.slice(7));
+    if (verified) return true;
+  }
+  const tokenCookie = cookieStore.get('auth_token')?.value || cookieStore.get('token')?.value;
+  if (tokenCookie) {
+    const verified = verifyJwt(tokenCookie);
+    if (verified) return true;
+  }
+  const geoserverAuthCookie = cookieStore.get('geoserver_auth')?.value;
+  const refreshTokenCookie = cookieStore.get('refresh_token')?.value;
+  if (geoserverAuthCookie || refreshTokenCookie) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Strips workspace prefix from a style name (e.g. "sf:roads" -> "roads")
@@ -307,6 +328,13 @@ export async function PUT(req: NextRequest) {
 
 async function handleSaveStyle(req: NextRequest) {
   try {
+    if (!(await isRequestAuthenticated(req))) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Authentication required to create, edit, or save GeoServer styles.' },
+        { status: 401 }
+      );
+    }
+
     const { geoserverBase, geoserverAuth } = await getGeoServerContext(req);
     const body = await req.json();
     const { layerName, sldXml, setAsDefault = true, setDefaultOnly = false } = body;
@@ -641,6 +669,13 @@ async function handleSaveStyle(req: NextRequest) {
 // ----------------------------------------------------------------------------
 export async function DELETE(req: NextRequest) {
   try {
+    if (!(await isRequestAuthenticated(req))) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Authentication required to delete GeoServer styles.' },
+        { status: 401 }
+      );
+    }
+
     const { geoserverBase, geoserverAuth } = await getGeoServerContext(req);
     const { searchParams } = new URL(req.url);
 

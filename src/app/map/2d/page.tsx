@@ -404,6 +404,18 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
   const [isMobile, setIsMobile] = useState(false);
   const [isQueryDrawing, setIsQueryDrawing] = useState(false);
 
+  const isMapOwner = Boolean(
+    user && mapDetail?.created_by && (
+      String(mapDetail.created_by) === String(user.username) ||
+      String(mapDetail.created_by) === String(user.id) ||
+      user.role === 'ADMIN'
+    )
+  );
+
+  const isPublicReadOnly = Boolean(
+    (isPublicMap && (!token || !isMapOwner)) || (!token && !isQuick)
+  );
+
   useEffect(() => {
     const handleResize = () => {
       setIsMobile(window.innerWidth < 768);
@@ -4973,6 +4985,15 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
   };
 
   const handleOpenStyleEditor = async (layer: any) => {
+    if (isPublicReadOnly) {
+      notification.info({
+        message: 'Read-Only Mode',
+        description: 'Style editing is disabled on shared public maps.',
+        placement: 'topRight',
+      });
+      return;
+    }
+
     let schema: Record<string, any> = {};
     try {
       const response = await apiRequest(`/datasets/${layer.id}/`);
@@ -5067,7 +5088,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
   }, []);
 
   const startWfsDraw = useCallback(async (layerId: string) => {
-    if (isQuick) return;
+    if (isQuick || isPublicReadOnly) return;
     if (!mapInstance.current || !layerId) return;
 
     stopWfsDraw();
@@ -5161,13 +5182,15 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
         description: err?.message || 'Could not fetch layer schema for drawing.',
       });
     }
-  }, [isQuick, stopWfsDraw, stopMeasurement, stopDrawingAnnotation, stopQueryDraw, user?.geoserverUrl, user?.geoserverAuth, addedLayers, notification]);
+  }, [isQuick, isPublicReadOnly, stopWfsDraw, stopMeasurement, stopDrawingAnnotation, stopQueryDraw, user?.geoserverUrl, user?.geoserverAuth, addedLayers, notification]);
 
   const handleCreateFeature = async () => {
-    if (isQuick) {
+    if (isQuick || isPublicReadOnly) {
       notification.warning({
         message: 'Editing Disabled',
-        description: 'Feature creation is not permitted in Quick Map mode.',
+        description: isPublicReadOnly
+          ? 'Feature creation is not permitted on public shared maps.'
+          : 'Feature creation is not permitted in Quick Map mode.',
       });
       return;
     }
@@ -5364,10 +5387,12 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
   };
 
   const handleSaveUpdateFeature = async (feature: any) => {
-    if (isQuick) {
+    if (isQuick || isPublicReadOnly) {
       notification.warning({
         message: 'Editing Disabled',
-        description: 'Feature modification is not permitted in Quick Map mode.',
+        description: isPublicReadOnly
+          ? 'Feature modification is not permitted on public shared maps.'
+          : 'Feature modification is not permitted in Quick Map mode.',
       });
       return;
     }
@@ -5553,10 +5578,12 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
   };
 
   const handleDeleteFeature = async (feature: any) => {
-    if (isQuick) {
+    if (isQuick || isPublicReadOnly) {
       notification.warning({
         message: 'Editing Disabled',
-        description: 'Feature deletion is not permitted in Quick Map mode.',
+        description: isPublicReadOnly
+          ? 'Feature deletion is not permitted on public shared maps.'
+          : 'Feature deletion is not permitted in Quick Map mode.',
       });
       return;
     }
@@ -7105,7 +7132,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
             {leftPanelMode === 'info' ? (
               <div className="flex-grow overflow-y-auto overflow-x-hidden p-4 flex flex-col gap-4 max-w-full">
                 {/* Layer Selection and Add Feature Toolbar */}
-                {!isQuick && (
+                {!isQuick && !isPublicReadOnly && (
                   <div className="flex flex-col gap-2.5 bg-gray-50/90 p-3 rounded-xl border border-gray-200">
                     <div className="flex items-center justify-between">
                       <span className="text-[10px] uppercase font-bold text-gray-500 tracking-wider">
@@ -7179,7 +7206,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                 )}
 
                 {/* Add Feature Card (Form with identical ATTRIBUTE | VALUE structure) */}
-                {!isQuick && isAddFeatureActive && (
+                {!isQuick && !isPublicReadOnly && isAddFeatureActive && (
                   <div className="flex flex-col gap-2 p-3 bg-blue-50/40 border border-blue-200 rounded-xl animate-in fade-in duration-200">
                     <div className="text-xs font-extrabold text-blue-900 border-b border-blue-200 pb-1.5 flex items-center justify-between">
                       <span className="flex items-center gap-1.5 truncate">
@@ -7357,8 +7384,8 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                       </div>
 
                       {activeFeatures.map((feature, fIdx) => {
-                        const isEditing = !isQuick && editingFeatureId === feature.id;
-                        const canEdit = !isQuick && !!feature.fid;
+                        const isEditing = !isQuick && !isPublicReadOnly && editingFeatureId === feature.id;
+                        const canEdit = !isQuick && !isPublicReadOnly && !!feature.fid;
 
                         return (
                           <div
@@ -7518,8 +7545,8 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                       </div>
                       <span className="text-xs font-bold text-gray-700">No Features Found</span>
                       <span className="text-[11px] text-gray-400 max-w-[240px] leading-relaxed">
-                        {isQuick
-                          ? 'No features were identified at the clicked position. Click directly on a visible feature on the map.'
+                        {isQuick || isPublicReadOnly
+                          ? 'Click directly on any visible feature on the map to view its attributes.'
                           : clickedCoord
                             ? `No features found at [${clickedCoord[1].toFixed(4)}, ${clickedCoord[0].toFixed(4)}]. Click on a feature or click "Add Feature" above to create one.`
                             : 'Click on any feature on the map to view its details, or click "Add Feature" above.'}
@@ -7537,7 +7564,9 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                     schema={selectedLayerSchema}
                     geometryType={selectedLayerGeomType}
                     styleConfig={getActiveStyleConfig(selectedStyleLayer.id) || {}}
+                    readOnly={isPublicReadOnly}
                     onChange={(newConfig) => {
+                      if (isPublicReadOnly) return;
                       const layerStyleData = vectorLayerStyles[selectedStyleLayer.id];
                       const activeStyleId = layerStyleData?.activeStyleId;
 
@@ -8024,7 +8053,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
               {isMobile && (
                 <div className="w-12 h-1 bg-gray-200 rounded-full mx-auto my-2.5 shrink-0" />
               )}
-              <div className="p-4 border-b border-gray-100 flex items-center justify-between">
+              <div className="px-4 py-3 border-b border-gray-100 flex items-center justify-between">
                 <div className="flex items-center gap-2 min-w-0">
                   {activePanel === 'vector' && selectedAnalysisWorkflow && (
                     <Button
@@ -8191,6 +8220,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                     modal={modal}
                     token={token}
                     isQuickMap={isQuick}
+                    isReadOnly={isPublicReadOnly}
                     getVisibleFeatureIdsForLayer={getVisibleFeatureIdsForLayer}
                     getViewportBboxAndSize={getViewportBboxAndSize}
                     getOlLayer={getOlLayer}
@@ -8441,7 +8471,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
               {isMobile && (
                 <div className="w-12 h-1 bg-gray-200 rounded-full mx-auto my-2.5 shrink-0" />
               )}
-              <div className="p-4 border-b border-gray-100 flex items-center justify-between">
+              <div className="px-4 py-3 border-b border-gray-100 flex items-center justify-between">
                 <span className="font-bold text-gray-800 uppercase tracking-wider text-xs truncate">Go To XY</span>
                 <Button
                   type="text"

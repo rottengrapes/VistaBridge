@@ -30,6 +30,8 @@ import {
   List,
   Sheet,
   Download,
+  CheckSquare,
+  Square,
 } from 'lucide-react';
 
 
@@ -77,6 +79,7 @@ interface LayerListPanel2DProps {
   modal: any;
   token?: string | null;
   isQuickMap?: boolean;
+  isReadOnly?: boolean;
   getVisibleFeatureIdsForLayer?: (layerId: string) => Promise<string[]>;
   getViewportBboxAndSize?: () => { bbox: [number, number, number, number]; size: [number, number] } | null;
   getOlLayer?: (layerId: string) => any;
@@ -101,6 +104,7 @@ export default function LayerListPanel2D({
   modal,
   token,
   isQuickMap = false,
+  isReadOnly = false,
   getVisibleFeatureIdsForLayer,
   getViewportBboxAndSize,
   getOlLayer,
@@ -581,9 +585,27 @@ export default function LayerListPanel2D({
     },
   ];
 
+  const allChecked = addedLayers.length > 0 && addedLayers.every((l) => l.visible);
+  const visibleCount = addedLayers.filter((l) => l.visible).length;
+
+  const handleToggleAll = (targetVisible?: boolean) => {
+    const newVisible = typeof targetVisible === 'boolean' ? targetVisible : !allChecked;
+
+    setAddedLayers((prev) =>
+      prev.map((l) => ({ ...l, visible: newVisible }))
+    );
+
+    addedLayers.forEach((l) => {
+      const layerInstance = getOlLayer ? getOlLayer(l.id) : (window as any).vismapLayers?.[l.id];
+      if (layerInstance && typeof layerInstance.setVisible === 'function') {
+        layerInstance.setVisible(newVisible);
+      }
+    });
+  };
+
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex justify-between items-center">
+      <div className="flex justify-between items-center pb-2.5 border-b border-gray-100">
         <div className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Active Layers</div>
         <Button
           type="primary"
@@ -596,7 +618,25 @@ export default function LayerListPanel2D({
           Add Layer
         </Button>
       </div>
-      <Divider className="my-0 bg-gray-100" />
+
+      {/* Select All / Deselect All Action */}
+      {addedLayers.length > 0 && (
+        <div className="flex items-center justify-between">
+          <Button
+            size="small"
+            type="default"
+            onClick={() => handleToggleAll(!allChecked)}
+            icon={allChecked ? <Square size={12} className="text-gray-400" /> : <CheckSquare size={12} className="text-primary" />}
+            className="text-xs h-7 px-3 rounded-lg font-medium text-gray-700 hover:text-primary hover:border-primary flex items-center gap-1.5 shadow-2xs"
+          >
+            {allChecked ? 'Deselect All' : 'Select All'}
+          </Button>
+
+          <span className="text-[11px] font-mono text-gray-400">
+            {visibleCount}/{addedLayers.length} visible
+          </span>
+        </div>
+      )}
 
       <div className="flex flex-col gap-2">
         {[...addedLayers].reverse().map((layer, revIdx) => {
@@ -697,79 +737,102 @@ export default function LayerListPanel2D({
                 </Tooltip>
 
                 {/* Style Dropdown with GeoServer-defined Styles */}
-                {layer.styles && layer.styles.length > 1 ? (
-                  <Dropdown
-                    menu={{
-                      items: [
-                        {
-                          key: '__open_editor__',
-                          label: (
-                            <div className="flex items-center gap-1.5 text-xs font-semibold text-primary py-0.5">
-                              <Palette size={13} />
-                              <span>Open Style Editor</span>
-                            </div>
-                          ),
-                          onClick: () => _handleOpenStyleEditor(layer),
-                        },
-                        { type: 'divider' },
-                        ...(() => {
-                          const seen = new Set<string>();
-                          const uniqueStyles: Array<{ name: string; title?: string }> = [];
-                          (layer.styles || []).forEach((style: any) => {
-                            const raw = typeof style === 'string' ? style : style?.name || '';
-                            const clean = raw.includes(':') ? raw.split(':').pop() || raw : raw;
-                            if (clean && !seen.has(clean.toLowerCase())) {
-                              seen.add(clean.toLowerCase());
-                              uniqueStyles.push({
-                                name: clean,
-                                title: typeof style === 'object' && style?.title ? style.title : clean,
-                              });
-                            }
-                          });
+                <Dropdown
+                  menu={{
+                    items: [
+                      ...(!isReadOnly
+                        ? [
+                          {
+                            key: '__open_editor__',
+                            label: (
+                              <div className="flex items-center gap-1.5 text-xs font-semibold text-primary py-0.5">
+                                <Palette size={13} />
+                                <span>Open Style Editor</span>
+                              </div>
+                            ),
+                            onClick: () => _handleOpenStyleEditor(layer),
+                          },
+                        ]
+                        : []),
+                      ...(() => {
+                        const seen = new Set<string>();
+                        const uniqueStyles: Array<{ name: string; title?: string }> = [];
+                        const rawStyles: any[] = [...(layer.styles || [])];
+                        if (rawStyles.length === 0 && layer.activeStyle) {
+                          rawStyles.push({ name: layer.activeStyle, title: layer.activeStyle, legendUrl: '' });
+                        }
+                        rawStyles.forEach((style: any) => {
+                          const raw = typeof style === 'string' ? style : style?.name || '';
+                          const clean = raw.includes(':') ? raw.split(':').pop() || raw : raw;
+                          if (clean && !seen.has(clean.toLowerCase())) {
+                            seen.add(clean.toLowerCase());
+                            uniqueStyles.push({
+                              name: clean,
+                              title: typeof style === 'object' && style?.title ? style.title : clean,
+                            });
+                          }
+                        });
 
-                          return uniqueStyles.map((style) => {
-                            const sName = style.name;
-                            const sTitle = style.title || '';
-                            const hasCustomTitle = sTitle && sTitle !== sName;
-                            const activeClean = (layer.activeStyle || '').includes(':')
-                              ? (layer.activeStyle || '').split(':').pop() || layer.activeStyle
-                              : layer.activeStyle;
-                            const isActive = sName.toLowerCase() === (activeClean || '').toLowerCase();
+                        if (uniqueStyles.length === 0) {
+                          return isReadOnly
+                            ? [
+                              {
+                                key: '__readonly_info__',
+                                disabled: true,
+                                label: (
+                                  <span className="text-xs text-gray-400 italic">
+                                    Style editing disabled on public map
+                                  </span>
+                                ),
+                              },
+                            ]
+                            : [];
+                        }
 
-                            return {
-                              key: sName,
-                              label: (
-                                <div className="flex items-center justify-between gap-3 min-w-[130px] max-w-[220px]">
-                                  <div className="flex flex-col min-w-0">
-                                    <span className="text-xs font-mono font-semibold text-gray-800 truncate">
-                                      {sName}
+                        const styleItems = uniqueStyles.map((style) => {
+                          const sName = style.name;
+                          const sTitle = style.title || '';
+                          const hasCustomTitle = sTitle && sTitle !== sName;
+                          const activeClean = (layer.activeStyle || '').includes(':')
+                            ? (layer.activeStyle || '').split(':').pop() || layer.activeStyle
+                            : layer.activeStyle;
+                          const isActive = sName.toLowerCase() === (activeClean || '').toLowerCase();
+
+                          return {
+                            key: sName,
+                            label: (
+                              <div className="flex items-center justify-between gap-3 min-w-[130px] max-w-[220px]">
+                                <div className="flex flex-col min-w-0">
+                                  <span className="text-xs font-mono font-semibold text-gray-800 truncate">
+                                    {sName}
+                                  </span>
+                                  {hasCustomTitle && (
+                                    <span className="text-[10px] text-gray-400 truncate">
+                                      {sTitle}
                                     </span>
-                                    {hasCustomTitle && (
-                                      <span className="text-[10px] text-gray-400 truncate">
-                                        {sTitle}
-                                      </span>
-                                    )}
-                                  </div>
-                                  {isActive && (
-                                    <Tag color="blue" className="text-[9px] m-0 px-1 py-0 shrink-0">
-                                      Active
-                                    </Tag>
                                   )}
                                 </div>
-                              ),
-                              onClick: () => {
-                                setAddedLayers((prev) =>
-                                  prev.map((l) => (l.id === layer.id ? { ...l, activeStyle: sName } : l))
-                                );
-                                setVectorLayerStyles((prev) => ({
-                                  ...prev,
-                                  [layer.id]: {
-                                    ...prev[layer.id],
-                                    activeStyle: sName,
-                                  },
-                                }));
-                                applyVectorLayerStyle(layer.id, sName);
-                                // Persist as default style directly in GeoServer catalog
+                                {isActive && (
+                                  <Tag color="blue" className="text-[9px] m-0 px-1 py-0 shrink-0">
+                                    Active
+                                  </Tag>
+                                )}
+                              </div>
+                            ),
+                            onClick: () => {
+                              setAddedLayers((prev) =>
+                                prev.map((l) => (l.id === layer.id ? { ...l, activeStyle: sName } : l))
+                              );
+                              setVectorLayerStyles((prev) => ({
+                                ...prev,
+                                [layer.id]: {
+                                  ...prev[layer.id],
+                                  activeStyle: sName,
+                                },
+                              }));
+                              applyVectorLayerStyle(layer.id, sName);
+                              if (!isReadOnly) {
+                                // Persist as default style directly in GeoServer catalog only when not read-only
                                 fetch('/api/geoserver/styles', {
                                   method: 'POST',
                                   headers: { 'Content-Type': 'application/json' },
@@ -779,40 +842,32 @@ export default function LayerListPanel2D({
                                     setDefaultOnly: true,
                                   }),
                                 }).catch((err) => console.warn('Failed to persist default style to GeoServer:', err));
-                                notification.success({
-                                  message: 'Style Applied',
-                                  description: `Applied GeoServer style "${sName}" to layer "${layer.name}".`,
-                                  placement: 'topRight',
-                                });
-                              },
-                            };
-                          });
-                        })(),
-                      ]
-                    }}
-                    trigger={['click']}
-                    placement="bottomLeft"
-                  >
-                    <Tooltip title="Layer Styling & GeoServer Styles">
-                      <Button
-                        type="text"
-                        size="small"
-                        icon={<Palette size={12} className="text-primary hover:scale-110 transition-transform" />}
-                        className="flex items-center justify-center hover:bg-gray-100 rounded h-6 w-6"
-                      />
-                    </Tooltip>
-                  </Dropdown>
-                ) : (
-                  <Tooltip title="Style Layer (GeoStyler)">
+                              }
+                              notification.success({
+                                message: 'Style Applied',
+                                description: `Applied GeoServer style "${sName}" to layer "${layer.name}".`,
+                                placement: 'topRight',
+                              });
+                            },
+                          };
+                        });
+
+                        return isReadOnly ? styleItems : [{ type: 'divider' as const }, ...styleItems];
+                      })(),
+                    ]
+                  }}
+                  trigger={['click']}
+                  placement="bottomLeft"
+                >
+                  <Tooltip title={isReadOnly ? 'View Available Styles (Read-Only)' : 'Layer Styling & GeoServer Styles'}>
                     <Button
                       type="text"
                       size="small"
                       icon={<Palette size={12} className="text-primary hover:scale-110 transition-transform" />}
-                      onClick={() => _handleOpenStyleEditor(layer)}
                       className="flex items-center justify-center hover:bg-gray-100 rounded h-6 w-6"
                     />
                   </Tooltip>
-                )}
+                </Dropdown>
 
                 {/* {layer.type === 'VECTOR' && (
                   <Tooltip title={layer.labelsEnabled ? "Hide Labels" : "Show Labels"}>

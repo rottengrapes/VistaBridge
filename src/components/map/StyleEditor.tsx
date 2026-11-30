@@ -49,6 +49,7 @@ import {
   Eye,
   Sparkles,
   Trash2,
+  Lock,
 } from 'lucide-react';
 import { styleConfigToSld, sldToStyleConfig, StyleConfig } from '@/lib/gis/sldTransformer';
 
@@ -123,6 +124,7 @@ interface StyleEditorProps {
   onSaved?: (styleName: string) => void;
   onDeleted?: (deletedStyleName: string, newActiveStyle: string, remainingStyles: any[]) => void;
   onStylesLoaded?: (styles: Array<{ name: string; title?: string; workspace?: string }>, defaultStyle?: string) => void;
+  readOnly?: boolean;
 }
 
 export default function StyleEditor({
@@ -134,6 +136,7 @@ export default function StyleEditor({
   onSaved,
   onDeleted,
   onStylesLoaded,
+  readOnly = false,
 }: StyleEditorProps) {
   const [activeTab, setActiveTab] = useState<'visual' | 'sld'>('visual');
   const [selectedStyle, setSelectedStyle] = useState<string>(() => {
@@ -377,6 +380,7 @@ export default function StyleEditor({
   }, [styleConfig, layer?.name, layer?.type, geometryType]);
 
   const handleUpdate = (updates: Partial<typeof styleConfig>) => {
+    if (readOnly) return;
     onChange({
       ...styleConfig,
       ...updates,
@@ -391,6 +395,10 @@ export default function StyleEditor({
 
   // 1. Update the existing active style
   const handleUpdateCurrentStyle = async () => {
+    if (readOnly) {
+      message.warning('Styles cannot be modified or saved on public maps.');
+      return;
+    }
     const targetName = cleanStyleName(selectedStyle || activeGeoServerStyle || 'style', layerWorkspace);
     if (!targetName) {
       message.error('Invalid style name.');
@@ -446,6 +454,10 @@ export default function StyleEditor({
 
   // 3. Confirm Save as New Style
   const handleConfirmSaveNewStyle = async () => {
+    if (readOnly) {
+      message.warning('New styles cannot be created on public maps.');
+      return;
+    }
     const cleanName = cleanStyleName(newStyleInputName, layerWorkspace);
     if (!cleanName) {
       message.error('Please enter a valid style name.');
@@ -512,6 +524,10 @@ export default function StyleEditor({
 
   // 4. Delete the currently selected style
   const handleDeleteStyle = async () => {
+    if (readOnly) {
+      message.warning('Styles cannot be deleted on public maps.');
+      return;
+    }
     const targetName = cleanStyleName(selectedStyle || activeGeoServerStyle || '', layerWorkspace);
     if (!targetName) {
       message.error('No style selected to delete.');
@@ -626,6 +642,11 @@ export default function StyleEditor({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {readOnly && (
+              <span className="px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200 flex items-center gap-1">
+                <Lock size={10} /> Read-Only
+              </span>
+            )}
             {layerWorkspace && (
               <span className="px-1.5 py-0.5 rounded-md text-[9px] font-mono font-bold bg-gray-100 text-gray-600 border border-gray-200">
                 {layerWorkspace}
@@ -682,67 +703,69 @@ export default function StyleEditor({
           </div>
 
           {/* Responsive Action Buttons: New Style & Delete Style */}
-          <div className="flex items-center gap-2 w-full">
-            <Tooltip title="Save as a new style in GeoServer without modifying this one">
-              <Button
-                type="default"
-                icon={<Plus size={13} className="text-primary shrink-0" />}
-                onClick={handleOpenNewStyleModal}
-                className="flex-1 text-xs font-semibold hover:border-primary hover:text-primary h-8.5 rounded-xl flex items-center justify-center gap-1.5"
-              >
-                <span>New Style</span>
-              </Button>
-            </Tooltip>
-
-            <Tooltip
-              title={
-                availableStyles.length <= 1
-                  ? "Cannot delete the layer's only style"
-                  : `Delete style "${selectedStyle || activeGeoServerStyle}"`
-              }
-            >
-              <Popconfirm
-                title="Delete Style from GeoServer"
-                description={
-                  <div className="max-w-[240px] text-xs flex flex-col gap-1 py-1">
-                    <span>
-                      Are you sure you want to delete style{' '}
-                      <strong className="font-mono text-red-600">
-                        "{selectedStyle || activeGeoServerStyle}"
-                      </strong>
-                      ?
-                    </span>
-                    {(selectedStyle || activeGeoServerStyle) === activeGeoServerStyle && (
-                      <span className="text-[11px] text-amber-600 font-medium bg-amber-50 p-1.5 rounded border border-amber-200 mt-1">
-                        Notice: This is the active default style. A remaining alternate style will be promoted to default.
-                      </span>
-                    )}
-                  </div>
-                }
-                onConfirm={handleDeleteStyle}
-                okText="Delete"
-                cancelText="Cancel"
-                okButtonProps={{ danger: true, loading: isDeleting }}
-                disabled={availableStyles.length <= 1 || isDeleting || isSaving}
-              >
+          {!readOnly && (
+            <div className="flex items-center gap-2 w-full">
+              <Tooltip title="Save as a new style in GeoServer without modifying this one">
                 <Button
-                  danger
                   type="default"
-                  icon={
-                    isDeleting ? (
-                      <RefreshCw size={13} className="animate-spin shrink-0" />
-                    ) : (
-                      <Trash2 size={13} className="shrink-0" />
-                    )
-                  }
-                  disabled={availableStyles.length <= 1 || isDeleting || isSaving}
-                  className="shrink-0 text-xs font-semibold h-8.5 px-3 rounded-xl flex items-center justify-center gap-1 border-red-200 text-red-500 hover:bg-red-50 hover:border-red-300 disabled:opacity-40 disabled:hover:bg-transparent"
+                  icon={<Plus size={13} className="text-primary shrink-0" />}
+                  onClick={handleOpenNewStyleModal}
+                  className="flex-1 text-xs font-semibold hover:border-primary hover:text-primary h-8.5 rounded-xl flex items-center justify-center gap-1.5"
                 >
-                  <span>Delete</span>
+                  <span>New Style</span>
                 </Button>
-              </Popconfirm>
-            </Tooltip>
-          </div>
+              </Tooltip>
+
+              <Tooltip
+                title={
+                  availableStyles.length <= 1
+                    ? "Cannot delete the layer's only style"
+                    : `Delete style "${selectedStyle || activeGeoServerStyle}"`
+                }
+              >
+                <Popconfirm
+                  title="Delete Style from GeoServer"
+                  description={
+                    <div className="max-w-[240px] text-xs flex flex-col gap-1 py-1">
+                      <span>
+                        Are you sure you want to delete style{' '}
+                        <strong className="font-mono text-red-600">
+                          "{selectedStyle || activeGeoServerStyle}"
+                        </strong>
+                        ?
+                      </span>
+                      {(selectedStyle || activeGeoServerStyle) === activeGeoServerStyle && (
+                        <span className="text-[11px] text-amber-600 font-medium bg-amber-50 p-1.5 rounded border border-amber-200 mt-1">
+                          Notice: This is the active default style. A remaining alternate style will be promoted to default.
+                        </span>
+                      )}
+                    </div>
+                  }
+                  onConfirm={handleDeleteStyle}
+                  okText="Delete"
+                  cancelText="Cancel"
+                  okButtonProps={{ danger: true, loading: isDeleting }}
+                  disabled={availableStyles.length <= 1 || isDeleting || isSaving}
+                >
+                  <Button
+                    danger
+                    type="default"
+                    icon={
+                      isDeleting ? (
+                        <RefreshCw size={13} className="animate-spin shrink-0" />
+                      ) : (
+                        <Trash2 size={13} className="shrink-0" />
+                      )
+                    }
+                    disabled={availableStyles.length <= 1 || isDeleting || isSaving}
+                    className="shrink-0 text-xs font-semibold h-8.5 px-3 rounded-xl flex items-center justify-center gap-1 border-red-200 text-red-500 hover:bg-red-50 hover:border-red-300 disabled:opacity-40 disabled:hover:bg-transparent"
+                  >
+                    <span>Delete</span>
+                  </Button>
+                </Popconfirm>
+              </Tooltip>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1392,32 +1415,41 @@ export default function StyleEditor({
       {/* 3. STICKY SAVE ACTIONS BAR                                        */}
       {/* ─────────────────────────────────────────────────────────────────── */}
       <div className="pt-2 flex flex-col gap-2">
-        <div className="flex items-center gap-2">
-          <Button
-            type="primary"
-            icon={isSaving ? <RefreshCw size={13} className="animate-spin" /> : <Save size={13} />}
-            loading={isSaving}
-            onClick={handleUpdateCurrentStyle}
-            className="flex-1 text-xs font-semibold bg-primary hover:bg-primary-hover shadow-xs h-9 rounded-xl"
-          >
-            {isSaving ? 'Saving...' : `Save Changes`}
-          </Button>
-
-          <Button
-            type="default"
-            icon={<Copy size={13} />}
-            onClick={handleOpenNewStyleModal}
-            className="text-xs font-semibold h-9 rounded-xl px-3 hover:border-primary hover:text-primary"
-          >
-            Save As...
-          </Button>
-        </div>
-
-        {lastSavedTimestamp && (
-          <div className="text-[10px] text-emerald-600 text-center font-medium flex items-center justify-center gap-1">
-            <CheckCircle2 size={11} /> Saved & Synced with GeoServer (
-            {new Date(lastSavedTimestamp).toLocaleTimeString()})
+        {readOnly ? (
+          <div className="bg-amber-50 border border-amber-200/80 rounded-xl p-2.5 text-xs text-amber-800 flex items-center gap-2 justify-center shadow-2xs">
+            <Lock size={13} className="text-amber-600 shrink-0" />
+            <span className="font-semibold">Style saving and editing are disabled on public maps.</span>
           </div>
+        ) : (
+          <>
+            <div className="flex items-center gap-2">
+              <Button
+                type="primary"
+                icon={isSaving ? <RefreshCw size={13} className="animate-spin" /> : <Save size={13} />}
+                loading={isSaving}
+                onClick={handleUpdateCurrentStyle}
+                className="flex-1 text-xs font-semibold bg-primary hover:bg-primary-hover shadow-xs h-9 rounded-xl"
+              >
+                {isSaving ? 'Saving...' : `Save Changes`}
+              </Button>
+
+              <Button
+                type="default"
+                icon={<Copy size={13} />}
+                onClick={handleOpenNewStyleModal}
+                className="text-xs font-semibold h-9 rounded-xl px-3 hover:border-primary hover:text-primary"
+              >
+                Save As...
+              </Button>
+            </div>
+
+            {lastSavedTimestamp && (
+              <div className="text-[10px] text-emerald-600 text-center font-medium flex items-center justify-center gap-1">
+                <CheckCircle2 size={11} /> Saved & Synced with GeoServer (
+                {new Date(lastSavedTimestamp).toLocaleTimeString()})
+              </div>
+            )}
+          </>
         )}
       </div>
 
