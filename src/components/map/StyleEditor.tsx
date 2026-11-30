@@ -409,7 +409,7 @@ export default function StyleEditor({
           workspace: layerWorkspace,
           styleName: targetName,
           sldXml: currentSldXml,
-          setAsDefault: targetName.toLowerCase() === (activeGeoServerStyle || '').toLowerCase(),
+          setAsDefault: true,
         }),
       });
 

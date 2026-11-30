@@ -769,6 +769,16 @@ export default function LayerListPanel2D({
                                   },
                                 }));
                                 applyVectorLayerStyle(layer.id, sName);
+                                // Persist as default style directly in GeoServer catalog
+                                fetch('/api/geoserver/styles', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({
+                                    layerName: layer.id,
+                                    styleName: sName,
+                                    setDefaultOnly: true,
+                                  }),
+                                }).catch((err) => console.warn('Failed to persist default style to GeoServer:', err));
                                 notification.success({
                                   message: 'Style Applied',
                                   description: `Applied GeoServer style "${sName}" to layer "${layer.name}".`,

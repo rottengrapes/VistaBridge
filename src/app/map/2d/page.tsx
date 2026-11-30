@@ -114,6 +114,7 @@ import WMTSTileGrid from 'ol/tilegrid/WMTS';
 import ImageStatic from 'ol/source/ImageStatic';
 import VectorSource from 'ol/source/Vector';
 import GeoJSON from 'ol/format/GeoJSON';
+import WMSGetFeatureInfo from 'ol/format/WMSGetFeatureInfo';
 import Draw, { createBox, createRegularPolygon } from 'ol/interaction/Draw';
 import DoubleClickZoom from 'ol/interaction/DoubleClickZoom';
 import { defaults as defaultInteractions } from 'ol/interaction';
@@ -708,6 +709,53 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
     [layerId: string]: LayerStyleData;
   }>({});
   const [infoData, setInfoData] = useState<any[]>([]);
+  const [selectedInfoLayerKey, setSelectedInfoLayerKey] = useState<string | null>(null);
+  const [isQueryingFeatures, setIsQueryingFeatures] = useState<boolean>(false);
+  const [clickedCoord, setClickedCoord] = useState<[number, number] | null>(null);
+
+  // Group identified features by layer for the horizontal pills selector
+  const groupedInfoLayers = useMemo(() => {
+    if (!infoData || infoData.length === 0) return [];
+
+    const groupMap = new globalThis.Map<string, {
+      layerKey: string;
+      layerId: string;
+      layerName: string;
+      cleanName: string;
+      features: any[];
+      count: number;
+    }>();
+
+    infoData.forEach(item => {
+      const key = item.layerId || item.layerName || 'layer_default';
+      const clean = item.cleanLayerName || (item.layerName ? (item.layerName.includes(':') ? item.layerName.split(':').pop()! : item.layerName) : 'Layer');
+      if (!groupMap.has(key)) {
+        groupMap.set(key, {
+          layerKey: key,
+          layerId: item.layerId || key,
+          layerName: item.layerName || key,
+          cleanName: clean,
+          features: [],
+          count: 0
+        });
+      }
+      const group = groupMap.get(key)!;
+      group.features.push(item);
+      group.count += 1;
+    });
+
+    return Array.from(groupMap.values());
+  }, [infoData]);
+
+  const activeInfoGroup = useMemo(() => {
+    if (groupedInfoLayers.length === 0) return null;
+    const found = groupedInfoLayers.find(g => g.layerKey === selectedInfoLayerKey);
+    return found || groupedInfoLayers[0];
+  }, [groupedInfoLayers, selectedInfoLayerKey]);
+
+  const activeFeatures = useMemo(() => {
+    return activeInfoGroup?.features || [];
+  }, [activeInfoGroup]);
 
   // WFS-T Editing State
   const [selectedWfsLayerId, setSelectedWfsLayerId] = useState<string>('');
@@ -2509,7 +2557,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                 format: 'image/png',
                 projection: proj,
                 tileGrid: wmtsTileGrid,
-                style: layerData.activeStyle || '',
+                style: resolvedActiveStyle || '',
                 wrapX: true,
                 tileLoadFunction: createWmsTileLoadFunction(geoserverAuth),
               }),
@@ -2540,7 +2588,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
               url: geoserverWmsUrl,
               params: {
                 'LAYERS': layerName,
-                ...(layerActiveStyle ? { 'STYLES': layerActiveStyle } : {}),
+                ...(resolvedActiveStyle ? { 'STYLES': resolvedActiveStyle } : {}),
                 'TILED': true,
                 '_t': Date.now(),
               },
@@ -2760,9 +2808,42 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
         const data = await response.json();
         setMapDetail(data);
         loadedMapIdRef.current = mapId;
+
+        // 1. Reconcile active measurements with DB so deleted ones never reappear
+        const activeMeasIds = (measurementSourceRef.current?.getFeatures() || [])
+          .map(f => f.getId()?.toString())
+          .filter(Boolean);
+        apiRequest('/maps/measurements', {
+          method: 'PUT',
+          body: JSON.stringify({ mapId, activeIds: activeMeasIds })
+        }).catch(err => console.warn('Failed to sync measurements on save:', err));
+
+        // 2. Reconcile active annotations with DB so deleted ones never reappear
+        const activeAnnIds = (annotationSourceRef.current?.getFeatures() || [])
+          .map(f => f.getId()?.toString())
+          .filter(Boolean);
+        apiRequest('/maps/annotations', {
+          method: 'PUT',
+          body: JSON.stringify({ mapId, activeIds: activeAnnIds })
+        }).catch(err => console.warn('Failed to sync annotations on save:', err));
+
+        // 3. For any layer with an active style, persist as default style directly in GeoServer
+        for (const lp of layersPayload) {
+          if (lp.activeStyle && !lp.layer_id.startsWith('wps_result_')) {
+            apiRequest('/geoserver/styles', {
+              method: 'POST',
+              body: JSON.stringify({
+                layerName: lp.layer_id,
+                styleName: lp.activeStyle,
+                setDefaultOnly: true
+              })
+            }).catch(err => console.warn('GeoServer default style persistence notice:', err));
+          }
+        }
+
         notification.success({
           message: 'Workspace Saved',
-          description: 'Map location, basemap state, and layers saved successfully.',
+          description: 'Map location, basemap state, layers, styles, and measurements saved successfully.',
           placement: 'topRight'
         });
       } else {
@@ -5582,6 +5663,8 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
     if (isLeftPanelOpen && leftPanelMode === 'info') {
       setIsLeftPanelOpen(false);
       setInfoData([]);
+      setIsQueryingFeatures(false);
+      setClickedCoord(null);
       setEditingFeatureId(null);
       setIsAddFeatureActive(false);
       setNewFeatureGeometry(null);
@@ -5682,6 +5765,42 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
     };
   };
 
+  const highlightFeaturesOnMap = (features: any[]) => {
+    if (!highlightSourceRef.current || !mapInstance.current) return;
+    highlightSourceRef.current.clear();
+    const mapProj = mapInstance.current.getView().getProjection().getCode() || 'EPSG:3857';
+    const geojsonFormat = new GeoJSON();
+
+    features.forEach(f => {
+      if (!f || !f.geometry) return;
+      try {
+        let olGeom = null;
+        if (typeof f.geometry.getType === 'function') {
+          olGeom = f.geometry;
+        } else {
+          const extractNum = (coords: any): number | null => {
+            if (!coords) return null;
+            if (Array.isArray(coords) && typeof coords[0] === 'number') return coords[0];
+            if (Array.isArray(coords) && Array.isArray(coords[0])) return extractNum(coords[0]);
+            return null;
+          };
+          const sampleNum = extractNum(f.geometry.coordinates);
+          const isDegrees = sampleNum !== null && Math.abs(sampleNum) <= 180;
+          const dataProj = isDegrees ? 'EPSG:4326' : mapProj;
+          olGeom = geojsonFormat.readGeometry(f.geometry, {
+            dataProjection: dataProj,
+            featureProjection: mapProj,
+          });
+        }
+        if (olGeom) {
+          highlightSourceRef.current?.addFeature(new Feature({ geometry: olGeom }));
+        }
+      } catch (err) {
+        console.warn('Failed to highlight feature geometry:', err);
+      }
+    });
+  };
+
   // Map click listener for Info Popup
   useEffect(() => {
     if (!mapInstance.current) return;
@@ -5695,139 +5814,173 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
       const lon = coord[0];
       const lat = coord[1];
 
+      // Track clicked coordinate and query loading without opening the details panel
+      setClickedCoord([lon, lat]);
+      setIsQueryingFeatures(true);
+
       if (isMobile) {
         updateCoordinatesText(lon, lat);
         setEditLon(lon.toFixed(6));
         setEditLat(lat.toFixed(6));
       }
 
-      // 1. Query client-side vector features (ignore highlight and drawing layers)
-      const featuresList: { feature: any; layer: any }[] = [];
-      map.forEachFeatureAtPixel(evt.pixel, (feature, layer) => {
-        if (layer === highlightLayerRef.current) return;
-        const id = feature.getId()?.toString() || '';
-        if (!id.startsWith('measure_') && !id.startsWith('annotation_')) {
-          featuresList.push({ feature, layer });
-        }
-      });
+      try {
+        // 1. Query client-side vector features (ignore highlight and drawing layers)
+        const featuresList: { feature: any; layer: any }[] = [];
+        map.forEachFeatureAtPixel(evt.pixel, (feature, layer) => {
+          if (layer === highlightLayerRef.current) return;
+          const id = feature.getId()?.toString() || '';
+          if (!id.startsWith('measure_') && !id.startsWith('annotation_')) {
+            featuresList.push({ feature, layer });
+          }
+        });
 
-      const parsedFeatures = featuresList.map(({ feature, layer }, index) => {
-        const props = feature.getProperties();
-        const tableRows = Object.entries(props)
-          .filter(([key]) => key !== 'geometry' && key !== 'layer')
-          .map(([key, val]: [string, any]) => ({
-            key,
-            attribute: key,
-            value: typeof val === 'object' ? JSON.stringify(val) : String(val)
-          }));
+        const parsedFeatures = featuresList.map(({ feature, layer }, index) => {
+          const props = feature.getProperties();
+          const tableRows = Object.entries(props)
+            .filter(([key]) => key !== 'geometry' && key !== 'layer')
+            .map(([key, val]: [string, any]) => ({
+              key,
+              attribute: key,
+              value: typeof val === 'object' ? JSON.stringify(val) : String(val)
+            }));
 
-        const layerName = layer?.get?.('name') || '';
-        const layerId = layer?.get?.('id') || layerName;
-        const displayInfo = formatFeatureDisplayInfo(layerName, props, feature.getId()?.toString(), index);
+          const layerName = layer?.get?.('name') || '';
+          const layerId = layer?.get?.('id') || layerName;
+          const displayInfo = formatFeatureDisplayInfo(layerName, props, feature.getId()?.toString(), index);
 
-        const geom = feature.getGeometry();
-        let geomObj: any = null;
-        if (geom) {
-          const geojsonFormat = new GeoJSON();
-          geomObj = geojsonFormat.writeGeometryObject(geom, {
-            dataProjection: 'EPSG:4326',
-            featureProjection: 'EPSG:3857',
-          });
-        }
+          const geom = feature.getGeometry();
+          let geomObj: any = null;
+          if (geom) {
+            const geojsonFormat = new GeoJSON();
+            geomObj = geojsonFormat.writeGeometryObject(geom, {
+              dataProjection: 'EPSG:4326',
+              featureProjection: 'EPSG:3857',
+            });
+          }
 
-        return {
-          id: feature.getId()?.toString() || `f_${index}_${Date.now()}`,
-          fid: feature.getId()?.toString(),
-          layerId: layerId,
-          layerName: layerName || layerId,
-          cleanLayerName: displayInfo.cleanLayerName,
-          displayName: displayInfo.displayName,
-          featureBadge: displayInfo.featureBadge,
-          geometry: geomObj,
-          properties: props,
-          title: displayInfo.title,
-          rows: tableRows
-        };
-      });
+          return {
+            id: feature.getId()?.toString() || `f_${index}_${Date.now()}`,
+            fid: feature.getId()?.toString(),
+            layerId: layerId,
+            layerName: layerName || layerId,
+            cleanLayerName: displayInfo.cleanLayerName,
+            displayName: displayInfo.displayName,
+            featureBadge: displayInfo.featureBadge,
+            geometry: geomObj,
+            properties: props,
+            title: displayInfo.title,
+            rows: tableRows
+          };
+        });
 
-      // 2. Query visible WMS layers using GetFeatureInfo
-      const wmsInfos: any[] = [];
-      const isWmsDisabled = servicesConfig.wms?.enabled === false;
-      const visibleWmsLayers = isWmsDisabled ? [] : addedLayers.filter(l => l.visible);
+        // 2. Query visible WMS layers using GetFeatureInfo
+        const wmsInfos: any[] = [];
+        const isWmsDisabled = servicesConfig.wms?.enabled === false;
+        const visibleWmsLayers = isWmsDisabled ? [] : addedLayers.filter(l => l.visible !== false);
 
-      const view = map.getView();
-      const viewResolution = view.getResolution();
-      const projection = view.getProjection();
-      const mapCRS = projection.getCode() || 'EPSG:3857';
+        const view = map.getView();
+        const viewResolution = view.getResolution();
+        const projection = view.getProjection();
+        const mapCRS = projection.getCode() || 'EPSG:3857';
 
-      let wmsSampleCoord: [number, number] | null = null;
+        let wmsSampleCoord: [number, number] | null = null;
 
-      const wmsPromises = visibleWmsLayers.map(async (layer) => {
-        const olLayer = olLayersRef.current[layer.id];
-        if (olLayer && olLayer instanceof TileLayer) {
-          const source = olLayer.getSource();
-          if (source && typeof (source as any).getFeatureInfoUrl === 'function') {
-            const url = (source as any).getFeatureInfoUrl(
-              evt.coordinate,
-              viewResolution,
-              projection,
-              {
-                'INFO_FORMAT': 'application/json',
-                'FEATURE_COUNT': '5',
-                'BUFFER': '1',
-              }
-            );
+        const wmsPromises = visibleWmsLayers.map(async (layer) => {
+          let olLayer = olLayersRef.current[layer.id] ||
+            olLayersRef.current[layer.name] ||
+            Object.values(olLayersRef.current).find((l: any) => l?.get?.('name') === layer.name || l?.get?.('id') === layer.id);
 
-            if (url) {
-              // Extract exact GeoServer server-side pixel sampling coordinate from WMS Tile parameters
-              if (!wmsSampleCoord) {
-                try {
-                  const parsedUrl = new URL(url);
-                  const bboxParam = parsedUrl.searchParams.get('BBOX');
-                  const widthParam = Number(parsedUrl.searchParams.get('WIDTH')) || 256;
-                  const heightParam = Number(parsedUrl.searchParams.get('HEIGHT')) || 256;
-                  const xParam = Number(parsedUrl.searchParams.get('X') || parsedUrl.searchParams.get('I'));
-                  const yParam = Number(parsedUrl.searchParams.get('Y') || parsedUrl.searchParams.get('J'));
+          if (olLayer) {
+            const source = typeof olLayer.getSource === 'function' ? olLayer.getSource() : null;
+            if (source && typeof (source as any).getFeatureInfoUrl === 'function') {
+              const url = (source as any).getFeatureInfoUrl(
+                evt.coordinate,
+                viewResolution,
+                projection,
+                {
+                  'INFO_FORMAT': 'application/json',
+                  'FEATURE_COUNT': '50',
+                  'BUFFER': '10',
+                }
+              );
 
-                  if (bboxParam && !isNaN(xParam) && !isNaN(yParam)) {
-                    const parts = bboxParam.split(',').map(Number);
-                    if (parts.length === 4 && parts.every(n => !isNaN(n))) {
-                      const sx = parts[0] + (xParam + 0.5) * ((parts[2] - parts[0]) / widthParam);
-                      const sy = parts[3] - (yParam + 0.5) * ((parts[3] - parts[1]) / heightParam);
-                      wmsSampleCoord = [sx, sy];
+              if (url) {
+                // Extract exact GeoServer server-side pixel sampling coordinate from WMS Tile parameters
+                if (!wmsSampleCoord) {
+                  try {
+                    const parsedUrl = new URL(url);
+                    const bboxParam = parsedUrl.searchParams.get('BBOX');
+                    const widthParam = Number(parsedUrl.searchParams.get('WIDTH')) || 256;
+                    const heightParam = Number(parsedUrl.searchParams.get('HEIGHT')) || 256;
+                    const xParam = Number(parsedUrl.searchParams.get('X') || parsedUrl.searchParams.get('I'));
+                    const yParam = Number(parsedUrl.searchParams.get('Y') || parsedUrl.searchParams.get('J'));
+
+                    if (bboxParam && !isNaN(xParam) && !isNaN(yParam)) {
+                      const parts = bboxParam.split(',').map(Number);
+                      if (parts.length === 4 && parts.every(n => !isNaN(n))) {
+                        const sx = parts[0] + (xParam + 0.5) * ((parts[2] - parts[0]) / widthParam);
+                        const sy = parts[3] - (yParam + 0.5) * ((parts[3] - parts[1]) / heightParam);
+                        wmsSampleCoord = [sx, sy];
+                      }
                     }
+                  } catch {
+                    // ignore
                   }
-                } catch {
-                  // ignore
                 }
-              }
 
-              try {
-                const headers: Record<string, string> = {};
-                if (user?.geoserverAuth) {
-                  headers['Authorization'] = user.geoserverAuth;
-                }
-                const res = await fetch(url, { headers });
-                if (res.ok) {
-                  const contentType = res.headers.get('content-type') || '';
-                  if (contentType.includes('application/json') || contentType.includes('text/json')) {
-                    const data = await res.json();
-                    if (data && data.features && data.features.length > 0) {
+                try {
+                  const headers: Record<string, string> = {};
+                  if (user?.geoserverAuth) {
+                    headers['Authorization'] = user.geoserverAuth;
+                  }
+                  const res = await fetch(url, { headers });
+                  if (res.ok) {
+                    const contentType = res.headers.get('content-type') || '';
+                    let geoFeatures: any[] = [];
+                    if (contentType.includes('application/json') || contentType.includes('text/json')) {
+                      const data = await res.json();
+                      if (data && Array.isArray(data.features)) {
+                        geoFeatures = data.features;
+                      }
+                    } else {
+                      const textVal = await res.text();
+                      try {
+                        const gmlFormat = new WMSGetFeatureInfo();
+                        const olParsedFeatures = gmlFormat.readFeatures(textVal);
+                        if (olParsedFeatures && olParsedFeatures.length > 0) {
+                          const geojsonFormat = new GeoJSON();
+                          geoFeatures = olParsedFeatures.map(f => geojsonFormat.writeFeatureObject(f));
+                        }
+                      } catch (parseErr) {
+                        console.warn(`WMS layer ${layer.name} non-JSON GetFeatureInfo parsing failed:`, parseErr);
+                      }
+                    }
+
+                    if (geoFeatures.length > 0) {
                       const clickCoordLonLat = transform(evt.coordinate, mapCRS, 'EPSG:4326') as [number, number];
                       const clickCoordMap = evt.coordinate as [number, number];
 
-                      // Filter features: only accept if click coordinate is strictly inside the polygon
-                      const matchedFeatures = data.features.filter((feature: any) =>
-                        isPointInsideGeometry(clickCoordLonLat, clickCoordMap, feature.geometry)
-                      );
+                      // Filter features: only accept if click coordinate is inside polygon (if polygon geometry),
+                      // but fallback to all returned features if the test is uncertain so GeoServer features are not discarded
+                      const matchedFeatures = geoFeatures.filter((feature: any) => {
+                        if (!feature.geometry) return true;
+                        const gType = feature.geometry.type || '';
+                        if (!gType.includes('Polygon')) return true;
+                        return isPointInsideGeometry(clickCoordLonLat, clickCoordMap, feature.geometry);
+                      });
 
-                      matchedFeatures.forEach((feature: any, idx: number) => {
+                      const featuresToUse = matchedFeatures.length > 0 ? matchedFeatures : geoFeatures;
+
+                      featuresToUse.forEach((feature: any, idx: number) => {
                         const props = feature.properties || {};
-                        const rows = Object.entries(props).map(([key, val]: [string, any]) => ({
-                          key,
-                          attribute: key,
-                          value: typeof val === 'object' ? JSON.stringify(val) : String(val)
-                        }));
+                        const rows = Object.entries(props)
+                          .filter(([key]) => key !== 'geometry' && key !== 'boundedBy')
+                          .map(([key, val]: [string, any]) => ({
+                            key,
+                            attribute: key,
+                            value: typeof val === 'object' ? JSON.stringify(val) : String(val)
+                          }));
 
                         const displayInfo = formatFeatureDisplayInfo(layer.name, props, feature.id, idx);
                         wmsInfos.push({
@@ -5845,234 +5998,234 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                         });
                       });
                     }
-                  } else {
-                    const textVal = await res.text();
-                    console.warn(`WMS layer ${layer.name} GetFeatureInfo returned non-JSON response:`, textVal.substring(0, 200));
                   }
+                } catch (err) {
+                  console.error(`Error fetching GetFeatureInfo for WMS layer ${layer.name}:`, err);
                 }
-              } catch (err) {
-                console.error(`Error fetching GetFeatureInfo for WMS layer ${layer.name}:`, err);
               }
             }
           }
+        });
+
+        await Promise.all(wmsPromises);
+
+        // 2b. Spatial fallback: If pixel-based WMS GetFeatureInfo returned nothing (e.g. transparent fill or unstyled polygons),
+        // perform a precision spatial WFS BBOX query around the click coordinate for visible vector layers
+        if (wmsInfos.length === 0 && parsedFeatures.length === 0) {
+          const clickCoordLonLat = transform(evt.coordinate, mapCRS, 'EPSG:4326') as [number, number];
+          const clickCoordMap = evt.coordinate as [number, number];
+          const lon = clickCoordLonLat[0];
+          const lat = clickCoordLonLat[1];
+          const res = viewResolution || 10;
+          // Tight buffer (~1.5 pixels) to avoid matching distant features
+          const deltaLon = Math.max(0.00001, (res * 1.5) / 111320);
+          const deltaLat = Math.max(0.00001, (res * 1.5) / 111320);
+          const minX = Math.max(-180, lon - deltaLon);
+          const maxX = Math.min(180, lon + deltaLon);
+          const minY = Math.max(-90, lat - deltaLat);
+          const maxY = Math.min(90, lat + deltaLat);
+
+          for (const layer of visibleWmsLayers) {
+            if (layer.type === 'RASTER') continue;
+            try {
+              const targetLayerId = layer.name || layer.id;
+              const spatialRes = await apiRequest(`/datasets/${encodeURIComponent(targetLayerId)}/features/?bbox=${minX},${minY},${maxX},${maxY}&page_size=5`);
+              if (spatialRes.ok) {
+                const spatialJson = await spatialRes.json();
+                if (spatialJson && Array.isArray(spatialJson.data) && spatialJson.data.length > 0) {
+                  const validFeatures = spatialJson.data.filter((f: any) =>
+                    f && typeof f === 'object' && f.id &&
+                    f.attribute !== 'Layer Name' &&
+                    f.attribute !== 'Service Type' &&
+                    f.attribute !== 'WFS Status' &&
+                    !('WFS Status' in f) &&
+                    (f.geometry || Object.keys(f).some(k => k !== 'id' && k !== 'attribute' && k !== 'value')) &&
+                    (!f.geometry || !f.geometry.type?.includes('Polygon') || isPointInsideGeometry(clickCoordLonLat, clickCoordMap, f.geometry))
+                  );
+
+                  const featuresToUse = validFeatures.length > 0 ? validFeatures : spatialJson.data.filter((f: any) =>
+                    f && typeof f === 'object' && f.id && !('WFS Status' in f)
+                  );
+
+                  featuresToUse.forEach((feature: any, idx: number) => {
+                    const props = { ...feature };
+                    delete props.geometry;
+                    delete props.geometry_type;
+                    const rows = Object.entries(props).map(([key, val]: [string, any]) => ({
+                      key,
+                      attribute: key,
+                      value: typeof val === 'object' ? JSON.stringify(val) : String(val)
+                    }));
+                    const displayInfo = formatFeatureDisplayInfo(layer.name, props, feature.id, idx);
+                    wmsInfos.push({
+                      id: feature.id || `spatial_${layer.id}_${idx}_${Date.now()}`,
+                      fid: feature.id,
+                      layerId: layer.id,
+                      layerName: layer.name,
+                      cleanLayerName: displayInfo.cleanLayerName,
+                      displayName: displayInfo.displayName,
+                      featureBadge: displayInfo.featureBadge,
+                      geometry: feature.geometry,
+                      properties: props,
+                      title: displayInfo.title,
+                      rows
+                    });
+                  });
+                }
+              }
+            } catch (spatialErr) {
+              console.warn(`Spatial fallback failed for layer ${layer.name}:`, spatialErr);
+            }
+          }
         }
-      });
 
-      await Promise.all(wmsPromises);
+        // 3. Query visible on-the-fly raster layers (in-memory GeoTIFF buffer / ImageLayer)
+        const rasterInfos: any[] = [];
+        const visibleRasterLayers = addedLayers.filter(l => l.visible !== false && l.type === 'RASTER');
 
-      // 2b. Spatial fallback: If pixel-based WMS GetFeatureInfo returned nothing (e.g. transparent fill or unstyled polygons),
-      // perform a precision spatial WFS BBOX query around the click coordinate for visible vector layers
-      if (wmsInfos.length === 0 && parsedFeatures.length === 0) {
-        const clickCoordLonLat = transform(evt.coordinate, mapCRS, 'EPSG:4326') as [number, number];
-        const clickCoordMap = evt.coordinate as [number, number];
-        const lon = clickCoordLonLat[0];
-        const lat = clickCoordLonLat[1];
-        const res = viewResolution || 10;
-        // Tight buffer (~1.5 pixels) to avoid matching distant features
-        const deltaLon = Math.max(0.00001, (res * 1.5) / 111320);
-        const deltaLat = Math.max(0.00001, (res * 1.5) / 111320);
-        const minX = Math.max(-180, lon - deltaLon);
-        const maxX = Math.min(180, lon + deltaLon);
-        const minY = Math.max(-90, lat - deltaLat);
-        const maxY = Math.min(90, lat + deltaLat);
+        // Use the exact sample coordinate that matches GeoServer WMS tile evaluation when available
+        const sampleCoord: [number, number] = wmsSampleCoord || (evt.coordinate as [number, number]);
 
-        for (const layer of visibleWmsLayers) {
-          if (layer.type === 'RASTER') continue;
-          try {
-            const targetLayerId = layer.name || layer.id;
-            const spatialRes = await apiRequest(`/datasets/${encodeURIComponent(targetLayerId)}/features/?bbox=${minX},${minY},${maxX},${maxY}&page_size=5`);
-            if (spatialRes.ok) {
-              const spatialJson = await spatialRes.json();
-              if (spatialJson && Array.isArray(spatialJson.data) && spatialJson.data.length > 0) {
-                const validFeatures = spatialJson.data.filter((f: any) =>
-                  f && typeof f === 'object' && f.id &&
-                  f.attribute !== 'Layer Name' &&
-                  f.attribute !== 'Service Type' &&
-                  f.attribute !== 'WFS Status' &&
-                  !('WFS Status' in f) &&
-                  (f.geometry || Object.keys(f).some(k => k !== 'id' && k !== 'attribute' && k !== 'value')) &&
-                  isPointInsideGeometry(clickCoordLonLat, clickCoordMap, f.geometry)
-                );
+        for (const layer of visibleRasterLayers) {
+          let buffer = layer.rawBuffer;
+          if (!buffer && layer.imageBlob) {
+            try {
+              buffer = await layer.imageBlob.arrayBuffer();
+              layer.rawBuffer = buffer; // Cache for future clicks
+            } catch {
+              // ignore
+            }
+          }
 
-                validFeatures.forEach((feature: any, idx: number) => {
-                  const props = { ...feature };
-                  delete props.geometry;
-                  delete props.geometry_type;
-                  const rows = Object.entries(props).map(([key, val]: [string, any]) => ({
-                    key,
-                    attribute: key,
-                    value: typeof val === 'object' ? JSON.stringify(val) : String(val)
-                  }));
-                  const displayInfo = formatFeatureDisplayInfo(layer.name, props, feature.id, idx);
-                  wmsInfos.push({
-                    id: feature.id || `spatial_${layer.id}_${idx}_${Date.now()}`,
-                    fid: feature.id,
-                    layerId: layer.id,
-                    layerName: layer.name,
-                    cleanLayerName: displayInfo.cleanLayerName,
-                    displayName: displayInfo.displayName,
-                    featureBadge: displayInfo.featureBadge,
-                    geometry: feature.geometry,
-                    properties: props,
-                    title: displayInfo.title,
-                    rows
+          if (buffer) {
+            try {
+              const sampleBbox: [number, number, number, number] =
+                (layer.bbox && Array.isArray(layer.bbox) && layer.bbox.length === 4)
+                  ? [layer.bbox[0], layer.bbox[1], layer.bbox[2], layer.bbox[3]]
+                  : [-180, -90, 180, 90];
+
+              const sample = await sampleRasterPixel(
+                buffer,
+                sampleBbox,
+                sampleCoord,
+                layer.name || 'Raster Result Layer',
+                layer.nativeCRS || 'EPSG:4326',
+                mapCRS
+              );
+
+              if (sample && sample.bands && sample.bands.length > 0) {
+                const rows: Array<{ key: string; attribute: string; value: string }> = [];
+
+                sample.bands.forEach(b => {
+                  rows.push({
+                    key: `band_${b.bandIndex}`,
+                    attribute: b.name,
+                    value: String(b.value)
                   });
                 });
-                if (validFeatures.length > 0) break;
-              }
-            }
-          } catch (spatialErr) {
-            console.warn(`Spatial fallback failed for layer ${layer.name}:`, spatialErr);
-          }
-        }
-      }
 
-      // 3. Query visible on-the-fly raster layers (in-memory GeoTIFF buffer / ImageLayer)
-      const rasterInfos: any[] = [];
-      const visibleRasterLayers = addedLayers.filter(l => l.visible && l.type === 'RASTER');
-
-      // Use the exact sample coordinate that matches GeoServer WMS tile evaluation when available
-      const sampleCoord: [number, number] = wmsSampleCoord || (evt.coordinate as [number, number]);
-
-      for (const layer of visibleRasterLayers) {
-        let buffer = layer.rawBuffer;
-        if (!buffer && layer.imageBlob) {
-          try {
-            buffer = await layer.imageBlob.arrayBuffer();
-            layer.rawBuffer = buffer; // Cache for future clicks
-          } catch {
-            // ignore
-          }
-        }
-
-        if (buffer) {
-          try {
-            const sampleBbox: [number, number, number, number] =
-              (layer.bbox && Array.isArray(layer.bbox) && layer.bbox.length === 4)
-                ? [layer.bbox[0], layer.bbox[1], layer.bbox[2], layer.bbox[3]]
-                : [-180, -90, 180, 90];
-
-            const sample = await sampleRasterPixel(
-              buffer,
-              sampleBbox,
-              sampleCoord,
-              layer.name || 'Raster Result Layer',
-              layer.nativeCRS || 'EPSG:4326',
-              mapCRS
-            );
-
-            if (sample && sample.bands && sample.bands.length > 0) {
-              const rows: Array<{ key: string; attribute: string; value: string }> = [];
-
-              sample.bands.forEach(b => {
-                rows.push({
-                  key: `band_${b.bandIndex}`,
-                  attribute: b.name,
-                  value: String(b.value)
+                const cleanRasterName = layer.name ? (layer.name.includes(':') ? layer.name.split(':').pop()! : layer.name) : 'Raster';
+                rasterInfos.push({
+                  id: `raster_${layer.id}_${Date.now()}`,
+                  layerId: layer.id,
+                  layerName: layer.name,
+                  cleanLayerName: cleanRasterName,
+                  displayName: 'Pixel Value',
+                  featureBadge: 'Raster',
+                  title: `${cleanRasterName} - Pixel Value`,
+                  rows
                 });
-              });
-
-              const cleanRasterName = layer.name ? (layer.name.includes(':') ? layer.name.split(':').pop()! : layer.name) : 'Raster';
-              rasterInfos.push({
-                id: `raster_${layer.id}_${Date.now()}`,
-                layerId: layer.id,
-                layerName: layer.name,
-                cleanLayerName: cleanRasterName,
-                displayName: 'Pixel Value',
-                featureBadge: 'Raster',
-                title: `${cleanRasterName} - Pixel Value`,
-                rows
-              });
+              }
+            } catch (sampleErr) {
+              console.warn(`Failed to sample raster pixel for layer ${layer.name}:`, sampleErr);
             }
-          } catch (sampleErr) {
-            console.warn(`Failed to sample raster pixel for layer ${layer.name}:`, sampleErr);
-          }
-        }
-      }
-
-      const allResults = [...parsedFeatures, ...rasterInfos, ...wmsInfos];
-
-      // Helper to compute layer zIndex (top-most in layer list / highest zIndex)
-      const getLayerZIndex = (layerIdOrName: string): number => {
-        if (!layerIdOrName) return -1;
-        const cleanTarget = layerIdOrName.includes(':') ? layerIdOrName.split(':').pop()! : layerIdOrName;
-
-        // 1. Find matching layer in addedLayers
-        const matchedLayer = addedLayers.find(l =>
-          l.id === layerIdOrName ||
-          l.name === layerIdOrName ||
-          (l.id && l.id.split(':').pop() === cleanTarget) ||
-          (l.name && l.name.split(':').pop() === cleanTarget)
-        );
-
-        const targetId = matchedLayer?.id || layerIdOrName;
-        const targetName = matchedLayer?.name || layerIdOrName;
-        const olLayer = olLayersRef.current[targetId] || olLayersRef.current[targetName];
-
-        let olZ = -1;
-        if (olLayer && typeof olLayer.getZIndex === 'function') {
-          const z = olLayer.getZIndex();
-          if (typeof z === 'number' && !isNaN(z)) {
-            olZ = z;
           }
         }
 
-        // 2. Position in addedLayers array (higher index = higher in layer list = placed above other layers)
-        const arrayIdx = addedLayers.findIndex(l =>
-          l.id === layerIdOrName ||
-          l.name === layerIdOrName ||
-          (l.id && l.id.split(':').pop() === cleanTarget) ||
-          (l.name && l.name.split(':').pop() === cleanTarget)
-        );
+        const allResults = [...parsedFeatures, ...rasterInfos, ...wmsInfos];
 
-        if (olZ >= 0) {
-          return olZ;
-        }
-        return arrayIdx >= 0 ? arrayIdx + 1 : 0;
-      };
+        // Helper to compute layer zIndex (top-most in layer list / highest zIndex)
+        const getLayerZIndex = (layerIdOrName: string): number => {
+          if (!layerIdOrName) return -1;
+          const cleanTarget = layerIdOrName.includes(':') ? layerIdOrName.split(':').pop()! : layerIdOrName;
 
-      let finalResults = allResults;
-      if (allResults.length > 0) {
-        // Find the maximum zIndex among all layers that returned features
-        let maxZ = -Infinity;
-        allResults.forEach(item => {
-          const idToTest = item.layerId || item.layerName;
-          const z = getLayerZIndex(idToTest);
-          if (z > maxZ) {
-            maxZ = z;
+          // 1. Find matching layer in addedLayers
+          const matchedLayer = addedLayers.find(l =>
+            l.id === layerIdOrName ||
+            l.name === layerIdOrName ||
+            (l.id && l.id.split(':').pop() === cleanTarget) ||
+            (l.name && l.name.split(':').pop() === cleanTarget)
+          );
+
+          const targetId = matchedLayer?.id || layerIdOrName;
+          const targetName = matchedLayer?.name || layerIdOrName;
+          const olLayer = olLayersRef.current[targetId] || olLayersRef.current[targetName];
+
+          let olZ = -1;
+          if (olLayer && typeof olLayer.getZIndex === 'function') {
+            const z = olLayer.getZIndex();
+            if (typeof z === 'number' && !isNaN(z)) {
+              olZ = z;
+            }
+          }
+
+          // 2. Position in addedLayers array (higher index = higher in layer list = placed above other layers)
+          const arrayIdx = addedLayers.findIndex(l =>
+            l.id === layerIdOrName ||
+            l.name === layerIdOrName ||
+            (l.id && l.id.split(':').pop() === cleanTarget) ||
+            (l.name && l.name.split(':').pop() === cleanTarget)
+          );
+
+          if (olZ >= 0) {
+            return olZ;
+          }
+          return arrayIdx >= 0 ? arrayIdx + 1 : 0;
+        };
+
+        // Deduplicate results by layerId + fid/id
+        const seenFeatureKeys = new Set<string>();
+        const deduplicatedResults: any[] = [];
+        allResults.forEach((item) => {
+          const key = `${item.layerId || item.layerName}_${item.fid || item.id}`;
+          if (!seenFeatureKeys.has(key)) {
+            seenFeatureKeys.add(key);
+            deduplicatedResults.push(item);
           }
         });
 
-        // Retain ONLY features belonging to the top-most layer(s) matching maxZ
-        finalResults = allResults.filter(item => {
-          const idToTest = item.layerId || item.layerName;
-          return getLayerZIndex(idToTest) === maxZ;
+        // Keep ALL features across all intersecting layers, ordered with top layers first
+        const finalResults = deduplicatedResults.sort((a, b) => {
+          const zA = getLayerZIndex(a.layerId || a.layerName);
+          const zB = getLayerZIndex(b.layerId || b.layerName);
+          return zB - zA;
         });
-      }
 
-      setInfoData(finalResults);
-      if (finalResults.length > 0) {
-        const firstVector = finalResults.find(f => f.layerId);
-        if (firstVector && firstVector.layerId) {
-          setSelectedWfsLayerId(firstVector.layerId);
-        }
+        setInfoData(finalResults);
+        if (finalResults.length > 0) {
+          const firstKey = finalResults[0].layerId || finalResults[0].layerName || 'default';
+          setSelectedInfoLayerKey(firstKey);
 
-        // Clear any previous selection highlight so the map doesn't produce flickering duplicate border overlays
-        if (highlightSourceRef.current) {
-          highlightSourceRef.current.clear();
-        }
+          const firstLayerFeatures = finalResults.filter(
+            f => (f.layerId || f.layerName || 'default') === firstKey
+          );
+          highlightFeaturesOnMap(firstLayerFeatures);
 
-        // Do not auto-open the left panel on map click; the user opens it by clicking the Info icon.
-        // If the info panel is already open, keep it in 'info' mode with the updated data.
-        if (isLeftPanelOpen && leftPanelMode === 'info') {
-          setLeftPanelMode('info');
+          const firstVector = finalResults.find(f => f.layerId);
+          if (firstVector && firstVector.layerId) {
+            setSelectedWfsLayerId(firstVector.layerId);
+          }
+        } else {
+          // When clicking empty space with no features, clear highlight and info data
+          if (highlightSourceRef.current) {
+            highlightSourceRef.current.clear();
+          }
+          setSelectedInfoLayerKey(null);
         }
-      } else {
-        // When clicking empty space with no features, clear highlight and info data
-        if (highlightSourceRef.current) {
-          highlightSourceRef.current.clear();
-        }
-        setInfoData([]);
+      } catch (clickErr) {
+        console.error('Error during map click feature query:', clickErr);
+      } finally {
+        setIsQueryingFeatures(false);
       }
     };
 
@@ -6111,6 +6264,8 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
       if (activePanel && activePanel !== 'gotoXY') {
         setIsLeftPanelOpen(false);
         setInfoData([]);
+        setIsQueryingFeatures(false);
+        setClickedCoord(null);
         setEditingFeatureId(null);
         setIsAddFeatureActive(false);
         setNewFeatureGeometry(null);
@@ -6884,7 +7039,7 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
           </Tooltip>
 
           {/* Toggle Info Popup */}
-          <Tooltip title="Toggle Feature Information" placement="right">
+          <Tooltip title={infoData.length > 0 ? `Feature Information (${infoData.length} identified)` : "Feature Information"} placement="right">
             <Button
               type="text"
               icon={
@@ -6894,8 +7049,11 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                   ) : (
                     <Info size={20} className={infoData.length > 0 ? 'text-primary' : 'text-gray-500 hover:text-primary transition-colors'} />
                   )}
+                  {isQueryingFeatures && !isLeftPanelOpen && (
+                    <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-blue-500 rounded-full animate-ping" />
+                  )}
                   {infoData.length > 0 && !isLeftPanelOpen && (
-                    <span className="absolute -top-1.5 -right-2 min-w-4 h-4 px-1 bg-red-500 text-white rounded-full flex items-center justify-center text-[9px] font-bold border border-white shadow-xs">
+                    <span className="absolute -top-1.5 -right-2.5 min-w-4 h-4 px-1 bg-red-500 text-white rounded-full flex items-center justify-center text-[9px] font-bold border border-white shadow-xs animate-in zoom-in-50 duration-200">
                       {infoData.length}
                     </span>
                   )}
@@ -6931,6 +7089,8 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                 onClick={() => {
                   setIsLeftPanelOpen(false);
                   setInfoData([]);
+                  setIsQueryingFeatures(false);
+                  setClickedCoord(null);
                   setSelectedStyleLayer(null);
                   setEditingFeatureId(null);
                   setIsAddFeatureActive(false);
@@ -7121,168 +7281,249 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                   </div>
                 )}
 
-                {/* Identified Existing Features List */}
-                {!isAddFeatureActive && infoData.length > 0 ? (
-                  <div className="flex flex-col gap-4">
-                    <div className="text-[10px] uppercase font-bold text-gray-400">
-                      Found {infoData.length} Feature{infoData.length > 1 ? 's' : ''}
+                {/* Identified Existing Features List or Loading Spinner */}
+                {isQueryingFeatures ? (
+                  <div className="flex flex-col items-center justify-center py-12 px-4 gap-3 text-center bg-gray-50/60 rounded-xl border border-gray-200 animate-in fade-in duration-200">
+                    <div className="w-7 h-7 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-xs font-semibold text-gray-700">Identifying features...</span>
+                      <span className="text-[11px] text-gray-400">
+                        {clickedCoord
+                          ? `Querying visible layers at [${clickedCoord[1].toFixed(5)}, ${clickedCoord[0].toFixed(5)}]`
+                          : 'Querying visible layers at clicked point'}
+                      </span>
                     </div>
-                    {infoData.map((feature, fIdx) => {
-                      const isEditing = !isQuick && editingFeatureId === feature.id;
-                      const canEdit = !isQuick && !!feature.fid;
+                  </div>
+                ) : !isAddFeatureActive && infoData.length > 0 ? (
+                  <div className="flex flex-col gap-3">
+                    {/* Horizontal X-Axis Scrollable Layer Pills */}
+                    <div className="flex flex-col gap-2 p-2.5 bg-gray-50/90 border border-gray-200 rounded-2xl shadow-xs">
+                      <div className="flex items-center justify-between px-1">
+                        <div className="flex items-center gap-1.5">
+                          <Layers size={13} className="text-primary shrink-0" />
+                          <span className="text-[10px] uppercase font-bold text-gray-500 tracking-wider">
+                            Layers with Features ({groupedInfoLayers.length})
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-semibold text-gray-500 bg-white border border-gray-200 px-2 py-0.5 rounded-full shadow-2xs">
+                          {infoData.length} total feature{infoData.length > 1 ? 's' : ''}
+                        </span>
+                      </div>
 
-                      return (
-                        <div key={feature.id} className="flex flex-col gap-2 p-3 bg-gray-50 border border-gray-150 rounded-xl shadow-xs">
-                          <div className="border-b border-gray-200 pb-2 flex items-start justify-between gap-2">
-                            <div className="flex flex-col min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 flex-wrap mb-1">
+                      {/* X-axis scrollable container with pills */}
+                      <div className="flex items-center gap-2 overflow-x-auto py-1 px-0.5 scrollbar-thin scrollbar-thumb-gray-300 scrollbar-track-transparent">
+                        {groupedInfoLayers.map((group) => {
+                          const isSelected = group.layerKey === activeInfoGroup?.layerKey;
+                          return (
+                            <button
+                              key={group.layerKey}
+                              type="button"
+                              onClick={() => {
+                                setSelectedInfoLayerKey(group.layerKey);
+                                highlightFeaturesOnMap(group.features);
+                                if (group.features[0]?.layerId) {
+                                  setSelectedWfsLayerId(group.features[0].layerId);
+                                }
+                              }}
+                              className={`shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer select-none ${
+                                isSelected
+                                  ? 'bg-primary text-white border border-primary shadow-xs ring-2 ring-primary/20 scale-[1.02]'
+                                  : 'bg-white hover:bg-gray-100/90 text-gray-700 border border-gray-200/90 shadow-2xs hover:border-gray-300'
+                              }`}
+                              title={`${group.cleanName} (${group.count} feature${group.count > 1 ? 's' : ''})`}
+                            >
+                              <span className="max-w-[130px] sm:max-w-[160px] truncate">{group.cleanName}</span>
+                              <span
+                                className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-full min-w-4 text-center leading-none ${
+                                  isSelected ? 'bg-white/25 text-white' : 'bg-gray-100 text-gray-600'
+                                }`}
+                              >
+                                {group.count}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Features list for the currently selected layer pill */}
+                    <div className="flex flex-col gap-3">
+                      <div className="flex items-center justify-between px-1 pt-1">
+                        <div className="text-[10px] uppercase font-bold text-gray-500 tracking-wider flex items-center gap-1.5">
+                          <span>Layer:</span>
+                          <span className="text-primary font-extrabold">{activeInfoGroup?.cleanName}</span>
+                          <span className="text-gray-400">({activeFeatures.length} feature{activeFeatures.length > 1 ? 's' : ''})</span>
+                        </div>
+                      </div>
+
+                      {activeFeatures.map((feature, fIdx) => {
+                        const isEditing = !isQuick && editingFeatureId === feature.id;
+                        const canEdit = !isQuick && !!feature.fid;
+
+                        return (
+                          <div
+                            key={feature.id}
+                            onClick={() => highlightFeaturesOnMap([feature])}
+                            className="flex flex-col gap-2 p-3 bg-gray-50 border border-gray-150 rounded-xl shadow-xs transition-colors hover:border-gray-300 cursor-pointer"
+                          >
+                            <div className="border-b border-gray-200 pb-2 flex items-start justify-between gap-2">
+                              <div className="flex flex-col min-w-0 flex-1">
+                                {activeFeatures.length > 1 && (
+                                  <div className="flex items-center gap-1.5 mb-1">
+                                    <span className="text-[9px] font-bold text-gray-500 bg-gray-200/80 px-1.5 py-0.2 rounded">
+                                      Feature {fIdx + 1} of {activeFeatures.length}
+                                    </span>
+                                  </div>
+                                )}
                                 <span
-                                  className="text-[10px] font-semibold text-primary bg-primary/10 px-1.5 py-0.5 rounded max-w-full break-words whitespace-normal"
-                                  title={feature.layerName || feature.cleanLayerName}
+                                  className="text-xs font-extrabold text-gray-800 break-words whitespace-normal block"
+                                  title={feature.displayName || feature.title}
                                 >
-                                  {feature.cleanLayerName || feature.layerName || 'Layer'}
+                                  {feature.displayName || feature.title}
                                 </span>
                               </div>
-                              <span
-                                className="text-xs font-extrabold text-gray-800 break-words whitespace-normal block"
-                                title={feature.displayName || feature.title}
-                              >
-                                {feature.displayName || feature.title}
-                              </span>
-                            </div>
-                            {canEdit && !isEditing && (
-                              <div className="flex items-center gap-1 shrink-0">
-                                <Tooltip title="Edit Attributes">
-                                  <Button
-                                    type="text"
-                                    size="small"
-                                    icon={<Edit2 size={13} className="text-gray-500 hover:text-primary" />}
-                                    onClick={() => {
-                                      setEditingFeatureId(feature.id);
-                                      const initialVals: Record<string, any> = {};
-                                      feature.rows.forEach((r: any) => {
-                                        initialVals[r.attribute] = r.value;
-                                      });
-                                      setEditValues(initialVals);
-                                      const targetLayer = feature.layerId || selectedWfsLayerId;
-                                      if (targetLayer) {
-                                        const geoserverUrl = getActiveGeoserverUrl(user?.geoserverUrl);
-                                        const geoserverAuth = user?.geoserverAuth || useAuthStore.getState().user?.geoserverAuth;
-                                        fetchWfsLayerSchema(targetLayer, geoserverUrl, geoserverAuth)
-                                          .then((s) => setEditingSchema(s))
-                                          .catch(() => { });
-                                      }
-                                    }}
-                                    className="w-6 h-6 flex items-center justify-center p-0 rounded-lg hover:bg-gray-200"
-                                  />
-                                </Tooltip>
-                                <Tooltip title="Delete Feature">
-                                  <Popconfirm
-                                    title="Delete Feature"
-                                    description={`Are you sure you want to delete ${feature.fid || 'this feature'} from GeoServer?`}
-                                    onConfirm={() => handleDeleteFeature(feature)}
-                                    okText="Delete"
-                                    cancelText="Cancel"
-                                    okButtonProps={{ danger: true }}
-                                  >
+                              {canEdit && !isEditing && (
+                                <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                  <Tooltip title="Edit Attributes">
                                     <Button
                                       type="text"
                                       size="small"
-                                      icon={<Trash2 size={13} className="text-gray-400 hover:text-red-500" />}
-                                      className="w-6 h-6 flex items-center justify-center p-0 rounded-lg hover:bg-red-50"
+                                      icon={<Edit2 size={13} className="text-gray-500 hover:text-primary" />}
+                                      onClick={() => {
+                                        setEditingFeatureId(feature.id);
+                                        const initialVals: Record<string, any> = {};
+                                        feature.rows.forEach((r: any) => {
+                                          initialVals[r.attribute] = r.value;
+                                        });
+                                        setEditValues(initialVals);
+                                        const targetLayer = feature.layerId || selectedWfsLayerId;
+                                        if (targetLayer) {
+                                          const geoserverUrl = getActiveGeoserverUrl(user?.geoserverUrl);
+                                          const geoserverAuth = user?.geoserverAuth || useAuthStore.getState().user?.geoserverAuth;
+                                          fetchWfsLayerSchema(targetLayer, geoserverUrl, geoserverAuth)
+                                            .then((s) => setEditingSchema(s))
+                                            .catch(() => { });
+                                        }
+                                      }}
+                                      className="w-6 h-6 flex items-center justify-center p-0 rounded-lg hover:bg-gray-200"
                                     />
-                                  </Popconfirm>
-                                </Tooltip>
+                                  </Tooltip>
+                                  <Tooltip title="Delete Feature">
+                                    <Popconfirm
+                                      title="Delete Feature"
+                                      description={`Are you sure you want to delete ${feature.fid || 'this feature'} from GeoServer?`}
+                                      onConfirm={() => handleDeleteFeature(feature)}
+                                      okText="Delete"
+                                      cancelText="Cancel"
+                                      okButtonProps={{ danger: true }}
+                                    >
+                                      <Button
+                                        type="text"
+                                        size="small"
+                                        icon={<Trash2 size={13} className="text-gray-400 hover:text-red-500" />}
+                                        className="w-6 h-6 flex items-center justify-center p-0 rounded-lg hover:bg-red-50"
+                                      />
+                                    </Popconfirm>
+                                  </Tooltip>
+                                </div>
+                              )}
+                              {isEditing && (
+                                <span className="text-[10px] text-amber-700 bg-amber-100/70 border border-amber-300 px-1.5 py-0.5 rounded font-medium">
+                                  Editing
+                                </span>
+                              )}
+                            </div>
+
+                            {feature.rows.length > 0 ? (
+                              <div className="border border-gray-150 rounded-lg overflow-hidden bg-white text-[11px] w-full" onClick={(e) => e.stopPropagation()}>
+                                <table className="w-full table-fixed border-collapse">
+                                  <thead>
+                                    <tr className="bg-gray-100/50 border-b border-gray-150">
+                                      <th className="px-2.5 py-1.5 text-left font-bold text-gray-500 uppercase tracking-wider text-[10px] w-5/12">Attribute</th>
+                                      <th className="px-2.5 py-1.5 text-left font-bold text-gray-500 uppercase tracking-wider text-[10px] w-7/12">Value</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {feature.rows.map((row: any, rIdx: number) => {
+                                      const schemaAttr = (editingSchema || wfsLayerSchema)?.attributes?.find(
+                                        (a) => a.name.toLowerCase() === row.attribute.toLowerCase()
+                                      );
+                                      const fieldType = schemaAttr ? schemaAttr.type : inferFieldType(row.value);
+                                      const isRequired = schemaAttr ? schemaAttr.required : false;
+
+                                      return (
+                                        <tr key={row.key} className={rIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/20'}>
+                                          <td className="px-2.5 py-1.5 border-b border-gray-100 font-semibold text-gray-700 break-words whitespace-normal w-5/12 align-top">
+                                            {row.attribute}
+                                          </td>
+                                          <td className="px-2.5 py-1.5 border-b border-gray-100 text-gray-600 font-mono text-[10px] break-words whitespace-normal w-7/12 align-top">
+                                            {isEditing ? (
+                                              <Input
+                                                size="small"
+                                                value={editValues[row.attribute] ?? row.value}
+                                                placeholder={getFieldPlaceholder(fieldType, isRequired)}
+                                                onChange={(e) =>
+                                                  setEditValues(prev => ({ ...prev, [row.attribute]: e.target.value }))
+                                                }
+                                                className="text-[10px] h-6 px-1.5 w-full"
+                                              />
+                                            ) : (
+                                              <span className="break-words whitespace-normal block">{row.value}</span>
+                                            )}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
+                            ) : (
+                              <div className="text-[10px] text-gray-400 italic">No attributes.</div>
+                            )}
+
+                            {isEditing && (
+                              <div className="flex items-center justify-end gap-2 pt-1 border-t border-gray-200" onClick={(e) => e.stopPropagation()}>
+                                <Button
+                                  size="small"
+                                  onClick={() => {
+                                    setEditingFeatureId(null);
+                                    setEditValues({});
+                                    setEditingSchema(null);
+                                  }}
+                                  className="text-xs h-7"
+                                >
+                                  Cancel
+                                </Button>
+                                <Button
+                                  type="primary"
+                                  size="small"
+                                  loading={isWfsSaving}
+                                  onClick={() => handleSaveUpdateFeature(feature)}
+                                  className="text-xs h-7 bg-primary"
+                                >
+                                  Save Changes
+                                </Button>
                               </div>
                             )}
-                            {isEditing && (
-                              <span className="text-[10px] text-amber-700 bg-amber-100/70 border border-amber-300 px-1.5 py-0.5 rounded font-medium">
-                                Editing
-                              </span>
-                            )}
                           </div>
-
-                          {feature.rows.length > 0 ? (
-                            <div className="border border-gray-150 rounded-lg overflow-hidden bg-white text-[11px] w-full">
-                              <table className="w-full table-fixed border-collapse">
-                                <thead>
-                                  <tr className="bg-gray-100/50 border-b border-gray-150">
-                                    <th className="px-2.5 py-1.5 text-left font-bold text-gray-500 uppercase tracking-wider text-[10px] w-5/12">Attribute</th>
-                                    <th className="px-2.5 py-1.5 text-left font-bold text-gray-500 uppercase tracking-wider text-[10px] w-7/12">Value</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {feature.rows.map((row: any, rIdx: number) => {
-                                    const schemaAttr = (editingSchema || wfsLayerSchema)?.attributes?.find(
-                                      (a) => a.name.toLowerCase() === row.attribute.toLowerCase()
-                                    );
-                                    const fieldType = schemaAttr ? schemaAttr.type : inferFieldType(row.value);
-                                    const isRequired = schemaAttr ? schemaAttr.required : false;
-
-                                    return (
-                                      <tr key={row.key} className={rIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/20'}>
-                                        <td className="px-2.5 py-1.5 border-b border-gray-100 font-semibold text-gray-700 break-words whitespace-normal w-5/12 align-top">
-                                          {row.attribute}
-                                        </td>
-                                        <td className="px-2.5 py-1.5 border-b border-gray-100 text-gray-600 font-mono text-[10px] break-words whitespace-normal w-7/12 align-top">
-                                          {isEditing ? (
-                                            <Input
-                                              size="small"
-                                              value={editValues[row.attribute] ?? row.value}
-                                              placeholder={getFieldPlaceholder(fieldType, isRequired)}
-                                              onChange={(e) =>
-                                                setEditValues(prev => ({ ...prev, [row.attribute]: e.target.value }))
-                                              }
-                                              className="text-[10px] h-6 px-1.5 w-full"
-                                            />
-                                          ) : (
-                                            <span className="break-words whitespace-normal block">{row.value}</span>
-                                          )}
-                                        </td>
-                                      </tr>
-                                    );
-                                  })}
-                                </tbody>
-                              </table>
-                            </div>
-                          ) : (
-                            <div className="text-[10px] text-gray-400 italic">No attributes.</div>
-                          )}
-
-                          {isEditing && (
-                            <div className="flex items-center justify-end gap-2 pt-1 border-t border-gray-200">
-                              <Button
-                                size="small"
-                                onClick={() => {
-                                  setEditingFeatureId(null);
-                                  setEditValues({});
-                                  setEditingSchema(null);
-                                }}
-                                className="text-xs h-7"
-                              >
-                                Cancel
-                              </Button>
-                              <Button
-                                type="primary"
-                                size="small"
-                                loading={isWfsSaving}
-                                onClick={() => handleSaveUpdateFeature(feature)}
-                                className="text-xs h-7 bg-primary"
-                              >
-                                Save Changes
-                              </Button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
                 ) : (
                   !isAddFeatureActive && (
-                    <div className="text-center py-8 text-gray-400 text-xs italic">
-                      {isQuick
-                        ? 'No feature selected. Click on a feature on the map to view its details.'
-                        : 'No feature selected. Click on a vector layer on the map or click "Add Feature".'}
+                    <div className="flex flex-col items-center justify-center py-10 px-4 text-center gap-2 bg-gray-50/40 rounded-xl border border-dashed border-gray-200">
+                      <div className="w-9 h-9 rounded-full bg-gray-100 flex items-center justify-center text-gray-400 mb-0.5">
+                        <MapPin size={18} />
+                      </div>
+                      <span className="text-xs font-bold text-gray-700">No Features Found</span>
+                      <span className="text-[11px] text-gray-400 max-w-[240px] leading-relaxed">
+                        {isQuick
+                          ? 'No features were identified at the clicked position. Click directly on a visible feature on the map.'
+                          : clickedCoord
+                            ? `No features found at [${clickedCoord[1].toFixed(4)}, ${clickedCoord[0].toFixed(4)}]. Click on a feature or click "Add Feature" above to create one.`
+                            : 'Click on any feature on the map to view its details, or click "Add Feature" above.'}
+                      </span>
                     </div>
                   )
                 )}
@@ -7406,6 +7647,14 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
                         if (!prev || prev.id !== selectedStyleLayer.id) return prev;
                         return updateLayerEntry(prev);
                       });
+
+                      setVectorLayerStyles(prev => ({
+                        ...prev,
+                        [selectedStyleLayer.id]: {
+                          ...prev[selectedStyleLayer.id],
+                          activeStyle: cleanSaved,
+                        }
+                      }));
 
                       // Refresh the OpenLayers WMS layer with cache-busting timestamp
                       const olLayer = olLayersRef.current[selectedStyleLayer.id];
@@ -7732,10 +7981,13 @@ function Map2DContent({ identifier, isQuickMap = false }: { identifier?: string;
               <Button
                 type="text"
                 icon={
-                  <div className="relative">
+                  <div className="relative flex items-center justify-center">
                     <Info size={18} className={isLeftPanelOpen && leftPanelMode === 'info' ? 'text-primary' : 'text-gray-500'} />
+                    {isQueryingFeatures && !isLeftPanelOpen && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-blue-500 rounded-full animate-ping" />
+                    )}
                     {infoData.length > 0 && !isLeftPanelOpen && (
-                      <span className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-red-500 rounded-full flex items-center justify-center text-[8px] text-white font-bold border border-white">
+                      <span className="absolute -top-1.5 -right-2 min-w-4 h-4 px-1 bg-red-500 rounded-full flex items-center justify-center text-[8px] text-white font-bold border border-white shadow-xs">
                         {infoData.length}
                       </span>
                     )}

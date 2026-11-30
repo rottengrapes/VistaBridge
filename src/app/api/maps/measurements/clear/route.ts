@@ -33,7 +33,17 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ success: true, ephemeral: true });
     }
 
-    await pool.query('DELETE FROM map_measurements WHERE map_id = $1', [mapId]);
+    // Resolve mapId if slug was provided
+    const mapCheck = await pool.query(
+      'SELECT id FROM map_workspaces WHERE id = $1 OR LOWER(slug) = LOWER($1)',
+      [mapId]
+    );
+    const resolvedMapId = mapCheck.rows.length > 0 ? mapCheck.rows[0].id : mapId;
+
+    await pool.query(
+      'DELETE FROM map_measurements WHERE map_id = $1 OR map_id = $2',
+      [resolvedMapId, mapId]
+    );
 
     return NextResponse.json({ success: true });
   } catch (err) {

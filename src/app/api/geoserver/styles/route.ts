@@ -309,11 +309,11 @@ async function handleSaveStyle(req: NextRequest) {
   try {
     const { geoserverBase, geoserverAuth } = await getGeoServerContext(req);
     const body = await req.json();
-    const { layerName, sldXml, setAsDefault = true } = body;
+    const { layerName, sldXml, setAsDefault = true, setDefaultOnly = false } = body;
 
     let { styleName, workspace } = body;
 
-    if (!sldXml || typeof sldXml !== 'string') {
+    if (!setDefaultOnly && (!sldXml || typeof sldXml !== 'string')) {
       return NextResponse.json({ error: 'Missing or invalid sldXml' }, { status: 400 });
     }
 
@@ -341,111 +341,113 @@ async function handleSaveStyle(req: NextRequest) {
       Authorization: geoserverAuth,
     };
 
-    // Step 1: Check if style already exists
-    const checkUrls = [];
-    if (workspace) {
-      checkUrls.push(
-        `${geoserverBase}/rest/workspaces/${encodeURIComponent(workspace)}/styles/${encodeURIComponent(styleName)}.json`
-      );
-    }
-    checkUrls.push(`${geoserverBase}/rest/styles/${encodeURIComponent(styleName)}.json`);
-
     let existingStyleUrl: string | null = null;
     let targetWorkspaceForStyle: string | null = workspace || null;
 
-    for (const url of checkUrls) {
-      try {
-        const checkRes = await fetch(url, {
-          method: 'GET',
-          headers: authHeaders,
-        });
-        if (checkRes.ok) {
-          existingStyleUrl = url.replace(/\.json$/, '');
-          targetWorkspaceForStyle = url.includes('/workspaces/') ? workspace : null;
-          break;
-        }
-      } catch {
-        // continue
-      }
-    }
-
-    // Step 2: Upload or Update SLD XML
-    if (existingStyleUrl) {
-      // Update existing style via PUT
-      const putRes = await fetch(existingStyleUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/vnd.ogc.sld+xml',
-          Authorization: geoserverAuth,
-        },
-        body: sldXml,
-      });
-
-      if (!putRes.ok && putRes.status !== 200 && putRes.status !== 201) {
-        const errText = await putRes.text();
-        return NextResponse.json(
-          { error: `GeoServer rejected style update: ${errText || putRes.statusText}` },
-          { status: putRes.status }
+    if (!setDefaultOnly) {
+      // Step 1: Check if style already exists
+      const checkUrls = [];
+      if (workspace) {
+        checkUrls.push(
+          `${geoserverBase}/rest/workspaces/${encodeURIComponent(workspace)}/styles/${encodeURIComponent(styleName)}.json`
         );
       }
-    } else {
-      // Create new style
-      const createStyleUrl = targetWorkspaceForStyle
-        ? `${geoserverBase}/rest/workspaces/${encodeURIComponent(targetWorkspaceForStyle)}/styles?name=${encodeURIComponent(styleName)}`
-        : `${geoserverBase}/rest/styles?name=${encodeURIComponent(styleName)}`;
+      checkUrls.push(`${geoserverBase}/rest/styles/${encodeURIComponent(styleName)}.json`);
 
-      let createRes = await fetch(createStyleUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/vnd.ogc.sld+xml',
-          Authorization: geoserverAuth,
-        },
-        body: sldXml,
-      });
+      for (const url of checkUrls) {
+        try {
+          const checkRes = await fetch(url, {
+            method: 'GET',
+            headers: authHeaders,
+          });
+          if (checkRes.ok) {
+            existingStyleUrl = url.replace(/\.json$/, '');
+            targetWorkspaceForStyle = url.includes('/workspaces/') ? workspace : null;
+            break;
+          }
+        } catch {
+          // continue
+        }
+      }
 
-      // If direct XML POST is rejected (older GeoServer requires JSON registration first):
-      if (!createRes.ok) {
-        const regUrl = targetWorkspaceForStyle
-          ? `${geoserverBase}/rest/workspaces/${encodeURIComponent(targetWorkspaceForStyle)}/styles`
-          : `${geoserverBase}/rest/styles`;
-
-        const regRes = await fetch(regUrl, {
-          method: 'POST',
+      // Step 2: Upload or Update SLD XML
+      if (existingStyleUrl) {
+        // Update existing style via PUT
+        const putRes = await fetch(existingStyleUrl, {
+          method: 'PUT',
           headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
+            'Content-Type': 'application/vnd.ogc.sld+xml',
             Authorization: geoserverAuth,
           },
-          body: JSON.stringify({
-            style: {
-              name: styleName,
-              filename: `${styleName}.sld`,
-            },
-          }),
+          body: sldXml,
         });
 
-        if (regRes.ok || regRes.status === 201) {
-          const putUrl = targetWorkspaceForStyle
-            ? `${geoserverBase}/rest/workspaces/${encodeURIComponent(targetWorkspaceForStyle)}/styles/${encodeURIComponent(styleName)}`
-            : `${geoserverBase}/rest/styles/${encodeURIComponent(styleName)}`;
+        if (!putRes.ok && putRes.status !== 200 && putRes.status !== 201) {
+          const errText = await putRes.text();
+          return NextResponse.json(
+            { error: `GeoServer rejected style update: ${errText || putRes.statusText}` },
+            { status: putRes.status }
+          );
+        }
+      } else {
+        // Create new style
+        const createStyleUrl = targetWorkspaceForStyle
+          ? `${geoserverBase}/rest/workspaces/${encodeURIComponent(targetWorkspaceForStyle)}/styles?name=${encodeURIComponent(styleName)}`
+          : `${geoserverBase}/rest/styles?name=${encodeURIComponent(styleName)}`;
 
-          createRes = await fetch(putUrl, {
-            method: 'PUT',
+        let createRes = await fetch(createStyleUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/vnd.ogc.sld+xml',
+            Authorization: geoserverAuth,
+          },
+          body: sldXml,
+        });
+
+        // If direct XML POST is rejected (older GeoServer requires JSON registration first):
+        if (!createRes.ok) {
+          const regUrl = targetWorkspaceForStyle
+            ? `${geoserverBase}/rest/workspaces/${encodeURIComponent(targetWorkspaceForStyle)}/styles`
+            : `${geoserverBase}/rest/styles`;
+
+          const regRes = await fetch(regUrl, {
+            method: 'POST',
             headers: {
-              'Content-Type': 'application/vnd.ogc.sld+xml',
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
               Authorization: geoserverAuth,
             },
-            body: sldXml,
+            body: JSON.stringify({
+              style: {
+                name: styleName,
+                filename: `${styleName}.sld`,
+              },
+            }),
           });
-        }
-      }
 
-      if (!createRes.ok && createRes.status !== 200 && createRes.status !== 201) {
-        const errText = await createRes.text();
-        return NextResponse.json(
-          { error: `GeoServer rejected style creation: ${errText || createRes.statusText}` },
-          { status: createRes.status }
-        );
+          if (regRes.ok || regRes.status === 201) {
+            const putUrl = targetWorkspaceForStyle
+              ? `${geoserverBase}/rest/workspaces/${encodeURIComponent(targetWorkspaceForStyle)}/styles/${encodeURIComponent(styleName)}`
+              : `${geoserverBase}/rest/styles/${encodeURIComponent(styleName)}`;
+
+            createRes = await fetch(putUrl, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/vnd.ogc.sld+xml',
+                Authorization: geoserverAuth,
+              },
+              body: sldXml,
+            });
+          }
+        }
+
+        if (!createRes.ok && createRes.status !== 200 && createRes.status !== 201) {
+          const errText = await createRes.text();
+          return NextResponse.json(
+            { error: `GeoServer rejected style creation: ${errText || createRes.statusText}` },
+            { status: createRes.status }
+          );
+        }
       }
     }
 
@@ -531,30 +533,85 @@ async function handleSaveStyle(req: NextRequest) {
         const layerPayload: any = {
           layer: {
             defaultStyle: targetDefaultPayload,
-            styles: { style: altStylesList },
+            ...(altStylesList.length > 0 ? { styles: { style: altStylesList } } : {}),
           },
         };
 
-        const putLayerUrl = matchedLayerUrl.replace(/\.json$/, '');
-        try {
-          const assignRes = await fetch(putLayerUrl, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              Authorization: geoserverAuth,
-            },
-            body: JSON.stringify(layerPayload),
-          });
-          if (assignRes.ok || assignRes.status === 200 || assignRes.status === 201) {
-            layerAssigned = true;
-          } else {
-            const errText = await assignRes.text();
-            console.warn(`Layer style binding response (${assignRes.status}):`, errText);
-          }
-        } catch (assignErr) {
-          console.warn('Error binding style to layer:', assignErr);
+        const putLayerUrls = [
+          matchedLayerUrl, // e.g. .../rest/layers/{layer}.json
+          matchedLayerUrl.replace(/\.json$/, ''), // e.g. .../rest/layers/{layer}
+        ];
+
+        let assignSuccess = false;
+
+        // Strategy A: JSON PUT with full layerPayload
+        for (const url of putLayerUrls) {
+          if (assignSuccess) break;
+          try {
+            const assignRes = await fetch(url, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                Authorization: geoserverAuth,
+              },
+              body: JSON.stringify(layerPayload),
+            });
+            if (assignRes.ok || assignRes.status === 200 || assignRes.status === 201) {
+              assignSuccess = true;
+            }
+          } catch {}
         }
+
+        // Strategy B: If failed, try JSON PUT with simplified defaultStyle (name only)
+        if (!assignSuccess && setAsDefault) {
+          const simplifiedPayload = {
+            layer: {
+              defaultStyle: { name: styleName }
+            }
+          };
+          for (const url of putLayerUrls) {
+            if (assignSuccess) break;
+            try {
+              const assignRes = await fetch(url, {
+                method: 'PUT',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                  Authorization: geoserverAuth,
+                },
+                body: JSON.stringify(simplifiedPayload),
+              });
+              if (assignRes.ok || assignRes.status === 200 || assignRes.status === 201) {
+                assignSuccess = true;
+              }
+            } catch {}
+          }
+        }
+
+        // Strategy C: If still failed, try XML PUT (universally compatible across GeoServer versions)
+        if (!assignSuccess && setAsDefault) {
+          const xmlBody = `<layer><defaultStyle><name>${styleName}</name></defaultStyle></layer>`;
+          for (const url of putLayerUrls) {
+            if (assignSuccess) break;
+            try {
+              const xmlRes = await fetch(url, {
+                method: 'PUT',
+                headers: {
+                  'Content-Type': 'application/xml',
+                  Accept: 'application/xml',
+                  Authorization: geoserverAuth,
+                },
+                body: xmlBody,
+              });
+              if (xmlRes.ok || xmlRes.status === 200 || xmlRes.status === 201) {
+                assignSuccess = true;
+              }
+            } catch {}
+          }
+        }
+
+        layerAssigned = assignSuccess;
       }
     }
 

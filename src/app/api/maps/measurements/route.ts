@@ -98,3 +98,52 @@ export async function POST(request: Request) {
     );
   }
 }
+
+export async function PUT(request: Request) {
+  try {
+    await ensureDb();
+    const body = await request.json();
+    const { mapId, activeIds } = body;
+
+    if (!mapId) {
+      return NextResponse.json(
+        { detail: 'mapId is required.' },
+        { status: 400 }
+      );
+    }
+
+    if (mapId === 'quick-map') {
+      return NextResponse.json({ success: true, ephemeral: true });
+    }
+
+    const mapCheck = await pool.query(
+      'SELECT id FROM map_workspaces WHERE id = $1 OR LOWER(slug) = LOWER($1)',
+      [mapId]
+    );
+    const resolvedMapId = mapCheck.rows.length > 0 ? mapCheck.rows[0].id : mapId;
+
+    if (!Array.isArray(activeIds) || activeIds.length === 0) {
+      // Reconcile: all measurements were removed
+      await pool.query(
+        'DELETE FROM map_measurements WHERE map_id = $1 OR map_id = $2',
+        [resolvedMapId, mapId]
+      );
+    } else {
+      // Reconcile: delete any measurements belonging to this workspace that are not in activeIds
+      const placeholders = activeIds.map((_, i) => `$${i + 3}`).join(', ');
+      await pool.query(
+        `DELETE FROM map_measurements 
+         WHERE (map_id = $1 OR map_id = $2) AND id NOT IN (${placeholders})`,
+        [resolvedMapId, mapId, ...activeIds]
+      );
+    }
+
+    return NextResponse.json({ success: true });
+  } catch (err) {
+    console.error('Failed to reconcile map measurements:', err);
+    return NextResponse.json(
+      { detail: 'Internal server error reconciling measurements.' },
+      { status: 500 }
+    );
+  }
+}
