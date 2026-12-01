@@ -106,6 +106,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const [form] = Form.useForm();
   const [dashboardForm] = Form.useForm();
   const [savingDashboard, setSavingDashboard] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [hideSubmenu, setHideSubmenu] = useState(false);
 
   const [createDashboardShareType, setCreateDashboardShareType] = useState<'PRIVATE' | 'ROLES' | 'PUBLIC'>('PRIVATE');
@@ -297,10 +298,13 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   };
 
   const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
       });
     } catch (err) {
       console.error('Failed to log out from server:', err);
@@ -309,7 +313,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
     // finish before the DOM element is unmounted, avoiding browser pointer-capture errors.
     setTimeout(() => {
       clearAuth();
-      window.location.href = '/login';
+      window.location.replace('/login');
     }, 50);
   };
 
@@ -514,6 +518,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
               <Button
                 type="primary"
                 block
+                loading={loggingOut}
                 icon={<LogOut size={18} />}
                 onClick={() => {
                   if (isMobile) {
@@ -524,7 +529,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
                 className="flex items-center justify-center gap-3 h-11 rounded-xl transition-all shadow-md hover:shadow-lg font-bold border-none"
                 style={{ backgroundColor: siteConfig.colors.secondary }}
               >
-                {!collapsed && <span>Sign Out</span>}
+                {!collapsed && <span>{loggingOut ? 'Signing Out...' : 'Sign Out'}</span>}
               </Button>
             </div>
           </div>
